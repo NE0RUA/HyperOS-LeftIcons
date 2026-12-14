@@ -1,0 +1,44 @@
+HyperOS 状态栏图标左移 v1.0.9（versionCode 10）更新说明
+=====================================================
+
+一、针对 LSPosed 崩溃日志与实测截图的根因修复
+
+1. 修复重启 SystemUI 长时间无法启动 / 崩溃（StackOverflowError + SIGSEGV）
+- 日志定位（LSPosed_20261214_092759.zip / tombstone_00）：
+  * v1.0.8 的 StatusBarIconView.updateDrawable(boolean) after Hook 中调用了
+    normalizeLeftIconView -> iv.getPaddingLeft()，触发 Android View.resolvePadding() ->
+    StatusBarIconView.onRtlPropertiesChanged() -> 内部再次调用 updateDrawable(true)，
+    在系统启动阶段造成无限递归（tombstone_00 报 512 帧栈溢出 SIGSEGV，PID 26148
+    连续出现 8 次 StackOverflowError 并刷写约 28MB 日志、引发两次 SystemUI ANR）。
+  * 此外，DarkIconManager.addHolder 在启动时会为约 40 个全部状态栏槽位创建视图
+    （含约 37 个 mBlocked=true 的隐藏槽位），v1.0.8 对它们全部做光学裁剪，放大了启动耗时。
+- v1.0.9 修复措施：
+  * 彻底移除 normalizeLeftIconView 中的 getPadding*/setPadding* 调用，从根源消除
+    View.resolvePadding() -> onRtlPropertiesChanged() -> updateDrawable(true) 递归环路。
+  * 移除 StatusBarIconView.updateDrawable、StatusBarIconView.set 及 onViewAdded 三个额外 Hook，
+    仅保留 MiuiStatusIconContainer.onMeasure(before) 与初始化完成后的规范化，消除对系统原生
+    右侧及通知图标 StatusBarIconView 调用的任何额外 Hook 分发开销。
+  * 新增 ThreadLocal<Boolean> IS_NORMALIZING 线程重入保护。
+  * 通过缓存字段 mBlocked 立即跳过被屏蔽槽位（isChildBlocked），仅裁剪用户实际选中的
+    leftIcons 槽位（volume / zen / location），大幅降低 SystemUI 重启初始化开销。
+
+2. 修复静音图标距时钟略宽于三图标间距的问题（完全对齐「时钟 ↔ 静音」基准间距）
+- 实测对比（09:30 v1.0.8 截图换算小米 15 1200px 宽度）：
+  * 铃铛 ↔ 月亮 = 17.4 px、月亮 ↔ GPS = 17.4 px（三图标间完全等距）。
+  * 时钟 ↔ 铃铛 = 26.7 px（比图标间宽约 9 px，因时钟区域本身已有约 12~14 px 原生右侧留白，
+    v1.0.8 额外追加的 wantPadEnd=11 px 叠加在原生留白之上）。
+- v1.0.9 调整：
+  * 移除容器尾部额外 wantPadEnd（保持 paddingEnd = 0 px），恢复时钟到静音铃铛约 14~15 px
+    的原生视觉间距；
+  * 将 TARGET_VISUAL_GAP_DP 从 4.5f 微调至 4.0f（iconSpacing = 11 px，加两侧各 1px 保护边与
+    抗锯齿边缘后约 15 px），使「时钟 ↔ 铃铛」「铃铛 ↔ 月亮」「月亮 ↔ GPS」与原生右侧
+    「信号 ↔ 4G（14.7 px）」保持完全一致的紧致等距。
+
+二、保留特性
+- 完整保留多图标并排显示、原生隐藏/消失生命周期、Folme 进退场与平移动画、超级岛自动避让。
+- 保留 debug_log_v2 默认关闭、ReflectHook 缓存与 O(1) 热路径拒判等性能优化。
+
+三、安装与验证建议
+- 使用与此前完全一致的发布签名证书与包名（io.github.hyperos.lefticons），可直接覆盖安装。
+- 安装后重启「系统界面 (com.android.systemui)」观察启动耗时是否恢复正常秒开，以及
+  「时钟 ↔ 静音 ↔ 勿扰 ↔ GPS」四处间距是否一致。

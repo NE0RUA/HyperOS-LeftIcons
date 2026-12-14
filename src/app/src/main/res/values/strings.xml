@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">状态栏图标左移</string>
+    <string name="app_desc">HyperOS 4 状态栏系统图标左移：多图标横向并排、超级岛自动避让、原生 Folme 动画（独立模块，可与 Pengeek 并存）</string>
+</resources>

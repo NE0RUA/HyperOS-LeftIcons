@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Status bar outline pill -->
+    <path
+        android:fillColor="#33FFFFFF"
+        android:pathData="M24,42h60a12,12 0,0 1,0 24h-60a12,12 0,0 1,0 -24z" />
+    <!-- Left-moved icons side-by-side -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,54m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M48,54m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+    <path
+        android:fillColor="#60A5FA"
+        android:pathData="M62,54m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+    <!-- Left-shift arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M80,52h-4l2.2,-2.2 -1.4,-1.4L72.2,53l4.6,4.6 1.4,-1.4L76,54h4z" />
+</vector>

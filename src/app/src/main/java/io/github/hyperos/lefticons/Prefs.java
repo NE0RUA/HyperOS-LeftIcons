@@ -1,0 +1,96 @@
+package io.github.hyperos.lefticons;
+
+import android.content.SharedPreferences;
+
+import java.util.HashSet;
+
+/**
+ * Shared preference keys, default values, and icon slot definitions.
+ */
+public final class Prefs {
+
+    public static final String PREFS_NAME = "left_icons_prefs";
+    public static final String KEY_ENABLED = "enabled";
+    // v2 key: default switched to false in 1.0.7 to keep SystemUI CPU/IPC overhead near zero.
+    public static final String KEY_DEBUG = "debug_log_v2";
+    // v2 key: semantics changed in 1.0.2 (only disables experimental geometry hooks,
+    // animation wiring always stays on). New key so the old saved "true" doesn't carry over.
+    public static final String KEY_NATIVE = "native_compat_v2";
+    public static final String KEY_PREFIX_SLOT = "slot_";
+
+    public static final class SlotItem {
+        public final String slot;
+        public final String title;
+        public final String summary;
+        public final boolean defaultEnabled;
+
+        public SlotItem(String slot, String title, String summary, boolean defaultEnabled) {
+            this.slot = slot;
+            this.title = title;
+            this.summary = summary;
+            this.defaultEnabled = defaultEnabled;
+        }
+
+        public String prefKey() {
+            return KEY_PREFIX_SLOT + slot;
+        }
+    }
+
+    public static final SlotItem[] SLOTS = new SlotItem[]{
+            new SlotItem("volume", "声音情景（静音 / 震动）", "slot: volume（默认开启）", true),
+            new SlotItem("location", "GPS 定位", "slot: location（默认开启）", true),
+            new SlotItem("zen", "勿扰模式", "slot: zen（默认开启）", true),
+            new SlotItem("alarm_clock", "闹钟", "slot: alarm_clock", false),
+            new SlotItem("network_speed", "实时网速", "slot: network_speed", false),
+            new SlotItem("bluetooth", "蓝牙", "slot: bluetooth", false),
+            new SlotItem("nfc", "NFC", "slot: nfc", false),
+            new SlotItem("headset", "耳机", "slot: headset", false),
+            new SlotItem("vpn", "VPN", "slot: vpn", false)
+    };
+
+    private Prefs() {
+    }
+
+    public static boolean readEnabled(SharedPreferences prefs) {
+        if (prefs == null) return true;
+        return prefs.getBoolean(KEY_ENABLED, true);
+    }
+
+    public static boolean readDebug(SharedPreferences prefs) {
+        if (prefs == null) return false;
+        return prefs.getBoolean(KEY_DEBUG, false);
+    }
+
+    /** Experimental-geometry-off switch: only disables the island width-mirror and
+     *  translationX/onLayout hooks. Animation/controller wiring always stays on.
+     *  Default off (= full experimental mode, field-tested v1.0.0 behavior). */
+    public static boolean readNative(SharedPreferences prefs) {
+        if (prefs == null) return false;
+        return prefs.getBoolean(KEY_NATIVE, false);
+    }
+
+    public static HashSet<String> readLeftSlots(SharedPreferences prefs) {
+        HashSet<String> result = new HashSet<String>();
+        for (SlotItem item : SLOTS) {
+            boolean checked = (prefs == null)
+                    ? item.defaultEnabled
+                    : prefs.getBoolean(item.prefKey(), item.defaultEnabled);
+            if (checked) {
+                result.add(item.slot);
+            }
+        }
+        return result;
+    }
+
+    public static void ensureDefaults(SharedPreferences localPrefs) {
+        if (localPrefs == null || localPrefs.contains(KEY_ENABLED)) return;
+        SharedPreferences.Editor editor = localPrefs.edit();
+        editor.putBoolean(KEY_ENABLED, true);
+        editor.putBoolean(KEY_DEBUG, false);
+        editor.putBoolean(KEY_NATIVE, false);
+        for (SlotItem item : SLOTS) {
+            editor.putBoolean(item.prefKey(), item.defaultEnabled);
+        }
+        editor.apply();
+    }
+}

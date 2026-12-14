@@ -1,0 +1,1656 @@
+package io.github.hyperos.lefticons;
+
+import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.Rect;
+import android.graphics.drawable.AnimationDrawable;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.DrawableWrapper;
+import android.graphics.drawable.Icon;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
+
+import io.github.hyperos.lefticons.ReflectHook.HookParam;
+import io.github.hyperos.lefticons.ReflectHook.MethodHook;
+
+/**
+ * HyperOS 4 (SystemUI Compose / Dagger) left-side status bar icons hook.
+ *
+ * Implements:
+ * 1. Dedicated HORIZONTAL MiuiStatusIconContainer (WRAP_CONTENT x MATCH_PARENT, setNeedLimitIcon=false,
+ *    pre-populated mBlockList + ignoredSlots + findOrInsertSlot guard) so 2+ simultaneous icons
+ *    display cleanly side-by-side.
+ * 2. Native Super Island avoidance via RealContainerIslandMonitor.updateContainerSize mirror math
+ *    without mutating right-side statusContainerSpace.
+ * 3. Native Folme appear/disappear/move/island animations via animatorController + updateLayoutFrom(0),
+ *    inverted-direction correctTranslationX fix, and batteryChanged=true on bounds-changed onLayout.
+ * 4. Uniform clock-matched optical spacing (~4.0 dp / ~13 px inner, ~15 px visual) via
+ *    OpticalTrimDrawable normalized safely in onMeasure (re-entrancy & blocked-slot guarded,
+ *    zero padding-resolution recursion) with cached reflection handles and O(1) fast rejection.
+ */
+public final class LeftIconsHook {
+
+    private static final String LEFT_ICONS_TAG = "leftIconsContainer";
+
+    /** Target visual edge-to-edge gap (~4.0 dp -> 13 px nominal / ~15 px visual, matching Clock ↔ Mute Bell and Signal ↔ 4G). */
+    private static final float TARGET_VISUAL_GAP_DP = 4.0f;
+    /** Horizontal anti-aliasing guard retained on each side when optically trimming a Drawable. */
+    private static final int TRIM_GUARD_PX = 1;
+    /** Alpha threshold (0..255) for detecting visible glyph pixels inside an icon drawable. */
+    private static final int OPTICAL_ALPHA_THRESHOLD = 24;
+    /** Maximum cache entries for measured optical bounds: {trimLeft, tightW}. */
+    private static final int OPTICAL_CACHE_LIMIT = 64;
+    private static final ConcurrentHashMap<String, int[]> OPTICAL_CACHE = new ConcurrentHashMap<String, int[]>();
+    private static final Map<Drawable, Boolean> CHECKED_NO_TRIM = Collections.synchronizedMap(new WeakHashMap<Drawable, Boolean>());
+    private static final Set<String> LOGGED_TRIM_KEYS = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final ThreadLocal<Boolean> IS_NORMALIZING = new ThreadLocal<Boolean>();
+
+    /** Cached resource ID for status_bar_island_padding (-1 = unresolved, 0 = missing). */
+    private static volatile int islandPadResId = -1;
+
+    /**
+     * DrawableWrapper that reports optically trimmed intrinsic width while drawing the underlying
+     * icon shifted by -trimLeft inside non-negative inner bounds (0, 0, scaledOrigW, bh).
+     */
+    private static final class OpticalTrimDrawable extends DrawableWrapper {
+        private final int origW;
+        private final int origH;
+        private final int trimLeft;
+        private final int tightW;
+        private int drawDx;
+        private int drawDy;
+
+        OpticalTrimDrawable(Drawable dr, int origW, int origH, int trimLeft, int tightW) {
+            super(dr);
+            this.origW = origW;
+            this.origH = origH;
+            this.trimLeft = trimLeft;
+            this.tightW = tightW;
+            this.drawDx = -trimLeft;
+            this.drawDy = 0;
+            dr.setBounds(0, 0, Math.max(1, origW), Math.max(1, origH));
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return tightW;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return origH;
+        }
+
+        @Override
+        protected void onBoundsChange(Rect bounds) {
+            int bw = Math.max(1, bounds.width());
+            int bh = Math.max(1, bounds.height());
+            float sx = (tightW > 0) ? ((float) bw / (float) tightW) : 1f;
+            int scaledOrigW = Math.max(bw, Math.round(origW * sx));
+            Drawable inner = getDrawable();
+            if (inner != null) {
+                inner.setBounds(0, 0, scaledOrigW, bh);
+            }
+            drawDx = bounds.left - Math.round(trimLeft * sx);
+            drawDy = bounds.top;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Drawable inner = getDrawable();
+            if (inner == null) return;
+            int save = canvas.save();
+            try {
+                if (drawDx != 0 || drawDy != 0) {
+                    canvas.translate(drawDx, drawDy);
+                }
+                inner.draw(canvas);
+            } finally {
+                canvas.restoreToCount(save);
+            }
+        }
+    }
+
+    private static boolean isLeftContainer(View v) {
+        return v != null && v.getTag() == LEFT_ICONS_TAG;
+    }
+
+    /**
+     * Experimental-geometry-off switch (default false = full experimental mode, v1.0.0 behavior).
+     * Only gates the island width-mirror hook and the translationX/onLayout fixes (sections 5/6).
+     * Controller wiring (animator/island/limit) is ALWAYS applied: field-tested on Xiaomi 15 /
+     * HyperOS 4.0.4.0, skipping it removes native appear/disappear animations.
+     */
+    private static volatile boolean nativeCompat = false;
+
+    /** One-time runtime structure dump of the real MiuiStatusIconContainer class. */
+    private static volatile boolean classDumped = false;
+
+    private static final class LeftIconsHolder {
+        final LinearLayout iconContainer;
+        final Object darkIconManager;
+        final Object iconController;
+        final Object injector;
+        final Object animatorController;
+
+        LeftIconsHolder(LinearLayout iconContainer, Object darkIconManager, Object iconController, Object injector, Object animatorController) {
+            this.iconContainer = iconContainer;
+            this.darkIconManager = darkIconManager;
+            this.iconController = iconController;
+            this.injector = injector;
+            this.animatorController = animatorController;
+        }
+    }
+
+    private LeftIconsHook() {
+    }
+
+    private static Method findDarkIconManagerCreateMethod(Class<?> factoryClass, ClassLoader cl) {
+        if (factoryClass == null) return null;
+        Class<?> locationCls = ReflectHook.findClassIfExists("com.android.systemui.statusbar.phone.StatusBarLocation", cl);
+        Class<?> darkDispatcherCls = ReflectHook.findClassIfExists("com.android.systemui.plugins.DarkIconDispatcher", cl);
+        Class<?> darkManagerCls = ReflectHook.findClassIfExists("com.android.systemui.statusbar.phone.ui.DarkIconManager", cl);
+        if (locationCls == null || darkDispatcherCls == null || darkManagerCls == null) return null;
+
+        for (Method m : factoryClass.getDeclaredMethods()) {
+            Class<?>[] pts = m.getParameterTypes();
+            if (pts.length == 3
+                    && LinearLayout.class.isAssignableFrom(pts[0])
+                    && pts[1] == locationCls
+                    && pts[2] == darkDispatcherCls
+                    && darkManagerCls.isAssignableFrom(m.getReturnType())) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Captures StatusBarIconController / DarkIconDispatcher / DarkIconManager factory from the
+     * fields of a desugared Kotlin lambda (field names are unstable f$0/f$1..., so match by type name,
+     * same strategy as the working pengeek implementation).
+     */
+    private static void captureDiFromFields(Object holderObj, Object[] diRefs, ClassLoader cl) {
+        if (holderObj == null) return;
+        Class<?> cls = holderObj.getClass();
+        if (diRefs[0] == null) {
+            java.lang.reflect.Field f = ReflectHook.findFieldByTypeName(cls, "StatusBarIconController");
+            Object v = ReflectHook.getFieldValueSilently(f, holderObj);
+            if (v != null) {
+                diRefs[0] = v;
+                ReflectHook.logI("[exec] captured StatusBarIconController from " + cls.getName());
+            }
+        }
+        if (diRefs[1] == null) {
+            java.lang.reflect.Field f = ReflectHook.findFieldByTypeName(cls, "DarkIconDispatcher");
+            Object v = ReflectHook.getFieldValueSilently(f, holderObj);
+            if (v != null) {
+                diRefs[1] = v;
+                ReflectHook.logI("[exec] captured DarkIconDispatcher from " + cls.getName());
+            }
+        }
+        if (diRefs[2] == null) {
+            java.lang.reflect.Field f = ReflectHook.findFieldByTypeName(cls, "SwitchingProvider");
+            Object v = ReflectHook.getFieldValueSilently(f, holderObj);
+            if (v != null) {
+                Method createM = findDarkIconManagerCreateMethod(v.getClass(), cl);
+                if (createM != null) {
+                    diRefs[2] = v;
+                    diRefs[3] = createM;
+                    ReflectHook.logI("[exec] captured DarkIconManager factory " + v.getClass().getName());
+                }
+            }
+        }
+    }
+
+    private static void getLocationNoTransform(View view, int[] out) {
+        int x = 0;
+        int y = 0;
+        View cur = view;
+        while (cur != null) {
+            x += cur.getLeft() - cur.getScrollX();
+            y += cur.getTop() - cur.getScrollY();
+            ViewParent p = cur.getParent();
+            cur = (p instanceof View) ? (View) p : null;
+        }
+        out[0] = x;
+        out[1] = y;
+    }
+
+    private static boolean isSystemLayoutRtl(View view) {
+        if (view == null) return false;
+        ViewParent p = view.getParent();
+        if (p instanceof View) {
+            return ((View) p).getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+        }
+        return view.getResources().getConfiguration().getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+    }
+
+    private static int dpToPxF(View view, float dp) {
+        if (view == null || view.getResources() == null) return Math.round(dp * 3f);
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, dp, view.getResources().getDisplayMetrics()));
+    }
+
+    private static int dpToPx(View view, int dp) {
+        return dpToPxF(view, dp);
+    }
+
+    /**
+     * Fixes HyperOS 4's MiuiStatusIconContainer.reloadDimens$3() initializing iconSpacing=6500 px
+     * and enforces uniform clock-matched edge-to-edge rhythm across optically trimmed left icons.
+     * Only touches our tagged leftIconsContainer.
+     */
+    private static void applyUniformIconSpacing(LinearLayout container, Field fIconSpacing, String when) {
+        if (!isLeftContainer(container)) return;
+        int cur;
+        if (fIconSpacing != null) {
+            try {
+                cur = fIconSpacing.getInt(container);
+            } catch (Throwable ignored) {
+                cur = ReflectHook.getIntFieldSilently(container, "iconSpacing", 0);
+            }
+        } else {
+            cur = ReflectHook.getIntFieldSilently(container, "iconSpacing", 0);
+        }
+        int targetGap = dpToPxF(container, TARGET_VISUAL_GAP_DP);
+        int target = Math.max(0, targetGap - TRIM_GUARD_PX * 2);
+        if (cur == target) return;
+        int maxSane = dpToPx(container, 12);
+        boolean wasBroken = (cur < 0 || cur > maxSane);
+        boolean wrote = false;
+        if (fIconSpacing != null) {
+            try {
+                fIconSpacing.setInt(container, target);
+                wrote = true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!wrote) {
+            wrote = ReflectHook.setIntFieldSilently(container, "iconSpacing", target);
+        }
+        if (wrote && (wasBroken || ReflectHook.debug)) {
+            ReflectHook.logI("[fix] applyUniformIconSpacing (" + when + "): raw=" + cur + " -> " + target);
+        }
+    }
+
+    private static String buildOpticalCacheKey(
+            Object child,
+            Drawable orig,
+            int w,
+            int h,
+            Field fIconViewIcon,
+            Field fSbIconDrawableIcon,
+            Field fSbIconLevel
+    ) {
+        try {
+            Object sbIcon = fIconViewIcon != null ? fIconViewIcon.get(child) : ReflectHook.getObjectFieldSilently(child, "mIcon");
+            if (sbIcon != null) {
+                Object rawIcon = fSbIconDrawableIcon != null
+                        ? fSbIconDrawableIcon.get(sbIcon)
+                        : ReflectHook.getObjectFieldSilently(sbIcon, "icon");
+                int level = fSbIconLevel != null
+                        ? fSbIconLevel.getInt(sbIcon)
+                        : ReflectHook.getIntFieldSilently(sbIcon, "iconLevel", 0);
+                if (rawIcon instanceof Icon) {
+                    Icon ic = (Icon) rawIcon;
+                    if (ic.getType() == Icon.TYPE_RESOURCE) {
+                        return ic.getResPackage() + ":" + ic.getResId() + ":" + level + ":" + orig.getLayoutDirection() + ":" + w + "x" + h;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String resolveSlotName(View child, Method mGetSlot) {
+        if (child == null) return "?";
+        try {
+            if (mGetSlot != null) {
+                Object s = mGetSlot.invoke(child);
+                if (s instanceof String) return (String) s;
+            }
+        } catch (Throwable ignored) {
+        }
+        Object s = ReflectHook.getObjectFieldSilently(child, "mSlot");
+        return s instanceof String ? (String) s : "?";
+    }
+
+    private static void logTrimOnce(String dedupKey, String msg) {
+        if (dedupKey == null) return;
+        if (LOGGED_TRIM_KEYS.size() >= OPTICAL_CACHE_LIMIT) {
+            return;
+        }
+        if (LOGGED_TRIM_KEYS.add(dedupKey)) {
+            ReflectHook.logI(msg);
+        }
+    }
+
+    private static int[] finalizeOpticalResult(
+            Drawable orig,
+            View child,
+            Method mGetSlot,
+            String key,
+            int w,
+            int h,
+            int minX,
+            int maxX
+    ) {
+        int trimLeft = Math.max(0, minX - TRIM_GUARD_PX);
+        int trimRight = Math.min(w - 1, maxX + TRIM_GUARD_PX);
+        int tightW = trimRight - trimLeft + 1;
+        int[] res = new int[]{trimLeft, tightW};
+        if (key != null) {
+            if (OPTICAL_CACHE.size() >= OPTICAL_CACHE_LIMIT) {
+                OPTICAL_CACHE.clear();
+            }
+            OPTICAL_CACHE.putIfAbsent(key, res);
+        }
+        if (tightW >= w || tightW < 6) {
+            return null;
+        }
+        String slot = resolveSlotName(child, mGetSlot);
+        int targetGap = dpToPxF(child, TARGET_VISUAL_GAP_DP);
+        int spacing = Math.max(0, targetGap - TRIM_GUARD_PX * 2);
+        logTrimOnce("ok:" + slot + ":" + (key != null ? key : (orig.getClass().getSimpleName() + ":" + w + "x" + h)),
+                "[trim] slot=" + slot + " cls=" + orig.getClass().getSimpleName()
+                        + " orig=" + w + "x" + h
+                        + " tight=[" + trimLeft + ".." + trimRight + "] w=" + tightW
+                        + " targetGap=" + targetGap + " spacing=" + spacing);
+        return res;
+    }
+
+    private static int[] scanArgbPixels(int[] px, int w, int h) {
+        int minX = w;
+        int maxX = -1;
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            for (int x = 0; x < w; x++) {
+                if (((px[row + x] >>> 24) & 0xff) > OPTICAL_ALPHA_THRESHOLD) {
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                }
+            }
+        }
+        return (maxX < minX) ? null : new int[]{minX, maxX};
+    }
+
+    /**
+     * Measures tight non-transparent horizontal bounds [trimLeft, tightW] of a status icon drawable
+     * (including TRIM_GUARD_PX on each side). Returns null if no trimming is needed or unsafe.
+     */
+    private static int[] measureOpticalBounds(
+            Drawable orig,
+            View child,
+            Field fIconViewIcon,
+            Field fSbIconDrawableIcon,
+            Field fSbIconLevel,
+            Method mGetSlot
+    ) {
+        int w = orig.getIntrinsicWidth();
+        int h = orig.getIntrinsicHeight();
+        if (w <= 6 || h <= 0 || w > 256 || h > 256) return null;
+
+        String key = buildOpticalCacheKey(child, orig, w, h, fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel);
+        if (key != null) {
+            int[] cached = OPTICAL_CACHE.get(key);
+            if (cached != null) {
+                return (cached[1] >= w || cached[1] < 6) ? null : cached;
+            }
+        }
+
+        // Unwrap DrawableWrapper chain (e.g. ScalingDrawableWrapper -> BitmapDrawable)
+        Drawable leaf = orig;
+        for (int depth = 0; depth < 4 && (leaf instanceof DrawableWrapper); depth++) {
+            Drawable inner = ((DrawableWrapper) leaf).getDrawable();
+            if (inner == null || inner == leaf) break;
+            leaf = inner;
+        }
+
+        // Hardware-safe BitmapDrawable fast path (also works when Bitmap.Config == HARDWARE)
+        if (leaf instanceof BitmapDrawable) {
+            Bitmap src = ((BitmapDrawable) leaf).getBitmap();
+            if (src != null && !src.isRecycled()) {
+                int bw = src.getWidth();
+                int bh = src.getHeight();
+                if (bw > 6 && bh > 0 && bw <= 512 && bh <= 512) {
+                    Bitmap copy = null;
+                    try {
+                        Bitmap readable = src;
+                        if (src.getConfig() != Bitmap.Config.ARGB_8888) {
+                            copy = src.copy(Bitmap.Config.ARGB_8888, false);
+                            readable = copy;
+                        }
+                        if (readable != null) {
+                            int[] px = new int[bw * bh];
+                            readable.getPixels(px, 0, bw, 0, 0, bw, bh);
+                            int[] range = scanArgbPixels(px, bw, bh);
+                            if (range == null) {
+                                return null;
+                            }
+                            int minX = range[0];
+                            int maxX = range[1];
+                            if (bw != w) {
+                                minX = Math.max(0, (int) Math.floor((double) minX * w / (double) bw));
+                                maxX = Math.min(w - 1, (int) Math.ceil((double) (maxX + 1) * w / (double) bw) - 1);
+                            }
+                            return finalizeOpticalResult(orig, child, mGetSlot, key, w, h, minX, maxX);
+                        }
+                    } catch (Throwable t) {
+                        String slot = resolveSlotName(child, mGetSlot);
+                        logTrimOnce("err-bmp:" + slot + ":" + orig.getClass().getSimpleName(),
+                                "[trim-err] bmp path slot=" + slot + " err=" + t);
+                    } finally {
+                        if (copy != null) {
+                            copy.recycle();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Software Canvas fallback for VectorDrawable, LayerDrawable, InsetDrawable, etc.
+        Rect savedBounds = new Rect(orig.getBounds());
+        int savedAlpha = orig.getAlpha();
+        ColorFilter savedCf = orig.getColorFilter();
+        Bitmap bmp = null;
+        try {
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bmp);
+            if (savedCf != null) {
+                orig.setColorFilter(null);
+            }
+            if (savedAlpha != 255) {
+                orig.setAlpha(255);
+            }
+            orig.setBounds(0, 0, w, h);
+            orig.draw(canvas);
+
+            int[] px = new int[w * h];
+            bmp.getPixels(px, 0, w, 0, 0, w, h);
+            int[] range = scanArgbPixels(px, w, h);
+            if (range == null) {
+                return null;
+            }
+            return finalizeOpticalResult(orig, child, mGetSlot, key, w, h, range[0], range[1]);
+        } catch (Throwable t) {
+            String slot = resolveSlotName(child, mGetSlot);
+            logTrimOnce("err:" + slot + ":" + orig.getClass().getSimpleName(),
+                    "[trim-err] slot=" + slot + " cls=" + orig.getClass().getSimpleName() + " err=" + t);
+            return null;
+        } finally {
+            try {
+                if (savedCf != null) {
+                    orig.setColorFilter(savedCf);
+                }
+                if (savedAlpha != 255) {
+                    orig.setAlpha(savedAlpha);
+                }
+                orig.setBounds(savedBounds);
+            } catch (Throwable ignored) {
+            }
+            if (bmp != null) {
+                bmp.recycle();
+            }
+        }
+    }
+
+    private static boolean isChildBlocked(View child, Field fIconViewBlocked, Method mIsIconBlocked) {
+        if (fIconViewBlocked != null) {
+            try {
+                return fIconViewBlocked.getBoolean(child);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (mIsIconBlocked != null) {
+            try {
+                return Boolean.TRUE.equals(mIsIconBlocked.invoke(child));
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Normalizes an unblocked StatusBarIconView inside leftIconsContainer so its View width
+     * matches its optically trimmed glyph width instead of carrying per-icon canvas padding.
+     * Deliberately avoids getPadding* / setPadding* calls that trigger View.resolvePadding() ->
+     * onRtlPropertiesChanged() -> updateDrawable(true) recursion during startup/attachment.
+     */
+    private static void normalizeLeftIconView(
+            View child,
+            Class<?> statusBarIconViewCls,
+            Field fIconViewBlocked,
+            Method mIsIconBlocked,
+            Field fIconViewIcon,
+            Field fSbIconDrawableIcon,
+            Field fSbIconLevel,
+            Method mGetSlot
+    ) {
+        if (child == null || !(child instanceof ImageView)) return;
+        if (statusBarIconViewCls != null && !statusBarIconViewCls.isInstance(child)) return;
+        if (Boolean.TRUE.equals(IS_NORMALIZING.get())) return;
+        if (isChildBlocked(child, fIconViewBlocked, mIsIconBlocked)) return;
+
+        ImageView iv = (ImageView) child;
+        Drawable orig = iv.getDrawable();
+        if (orig == null || orig instanceof OpticalTrimDrawable || orig instanceof AnimationDrawable) {
+            return;
+        }
+        if (CHECKED_NO_TRIM.containsKey(orig)) {
+            return;
+        }
+
+        IS_NORMALIZING.set(Boolean.TRUE);
+        try {
+            ViewGroup.LayoutParams lp = iv.getLayoutParams();
+            if (iv.getScaleType() == ImageView.ScaleType.CENTER
+                    && (lp == null || lp.width <= 0)
+                    && iv.getAdjustViewBounds()) {
+                iv.setAdjustViewBounds(false);
+            }
+
+            int w = orig.getIntrinsicWidth();
+            int h = orig.getIntrinsicHeight();
+            int[] bounds = measureOpticalBounds(orig, child, fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
+            if (bounds == null) {
+                CHECKED_NO_TRIM.put(orig, Boolean.TRUE);
+                String slot = resolveSlotName(child, mGetSlot);
+                logTrimOnce("skip:" + slot + ":" + orig.getClass().getSimpleName() + ":" + w + "x" + h,
+                        "[trim-skip] slot=" + slot + " cls=" + orig.getClass().getSimpleName()
+                                + " intrinsic=" + w + "x" + h
+                                + " scaleType=" + iv.getScaleType()
+                                + " lpW=" + (lp != null ? lp.width : -99));
+                return;
+            }
+
+            // Clear ImageView's mDrawable first so setImageDrawable(wrapped) does not call orig.setCallback(null)
+            iv.setImageDrawable(null);
+            OpticalTrimDrawable wrapped = new OpticalTrimDrawable(orig, w, h, bounds[0], bounds[1]);
+            iv.setImageDrawable(wrapped);
+
+            if (lp != null && lp.width > 0 && lp.height > 0 && h > 0) {
+                int newW = Math.max(1, Math.round((float) lp.height * bounds[1] / (float) h));
+                if (newW < lp.width) {
+                    lp.width = newW;
+                }
+            }
+        } finally {
+            IS_NORMALIZING.remove();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void populateBlockListsFromController(
+            ClassLoader cl,
+            View statusBar,
+            Object iconController,
+            HashSet<String> leftIcons,
+            ArrayList<String> leftBlockList,
+            ArrayList<String> keyguardRightBlockList
+    ) {
+        ArrayList<String> allSlotNames = new ArrayList<String>();
+        Object iconList = ReflectHook.getObjectFieldSilently(iconController, "mStatusBarIconList");
+        ArrayList<Object> mSlots = iconList != null
+                ? (ArrayList<Object>) ReflectHook.getObjectFieldSilently(iconList, "mSlots")
+                : null;
+        if (mSlots != null) {
+            for (Object slot : mSlots) {
+                String name = (String) ReflectHook.getObjectFieldSilently(slot, "mName");
+                if (name != null) allSlotNames.add(name);
+            }
+        }
+        if (allSlotNames.isEmpty() && statusBar != null) {
+            Resources res = statusBar.getResources();
+            int id = res.getIdentifier("config_statusBarIcons", "array", "com.android.systemui");
+            if (id != 0) {
+                allSlotNames.addAll(Arrays.asList(res.getStringArray(id)));
+            }
+        }
+        if (!allSlotNames.isEmpty()) {
+            updateBlockLists(cl, allSlotNames, leftIcons, leftBlockList, keyguardRightBlockList);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void updateBlockLists(
+            ClassLoader cl,
+            List<String> allSlotNames,
+            HashSet<String> leftIcons,
+            ArrayList<String> leftBlockList,
+            ArrayList<String> keyguardRightBlockList
+    ) {
+        Class<?> MiuiIconManagerUtils = ReflectHook.findClassIfExists("com.android.systemui.statusbar.phone.MiuiIconManagerUtils", cl);
+        ArrayList<String> rightBlockList = MiuiIconManagerUtils != null
+                ? (ArrayList<String>) ReflectHook.getStaticObjectFieldSilently(MiuiIconManagerUtils, "RIGHT_BLOCK_LIST")
+                : null;
+        if (rightBlockList == null) {
+            ReflectHook.logE("MiuiIconManagerUtils.RIGHT_BLOCK_LIST not found; left blocklist still built", null);
+        } else {
+            keyguardRightBlockList.clear();
+            keyguardRightBlockList.addAll(rightBlockList);
+        }
+        leftBlockList.clear();
+
+        for (String slotName : allSlotNames) {
+            if (leftIcons.contains(slotName)) {
+                if (rightBlockList != null && !rightBlockList.contains(slotName)) {
+                    rightBlockList.add(slotName);
+                }
+            } else if (!leftBlockList.contains(slotName)) {
+                leftBlockList.add(slotName);
+            }
+        }
+        ReflectHook.logI("[init] blocklists updated: slots=" + allSlotNames.size()
+                + " left=" + leftIcons + " leftBlockList=" + leftBlockList.size());
+    }
+
+    private static void updateBlockListsAndKnown(
+            ClassLoader cl,
+            List<String> allSlotNames,
+            HashSet<String> leftIcons,
+            ArrayList<String> leftBlockList,
+            ArrayList<String> keyguardRightBlockList,
+            Set<String> knownBlockedSlots
+    ) {
+        updateBlockLists(cl, allSlotNames, leftIcons, leftBlockList, keyguardRightBlockList);
+        knownBlockedSlots.clear();
+        knownBlockedSlots.addAll(leftBlockList);
+    }
+
+    /** Mirrors pengeek's hide/show sync: skip while control panel expands, else toggle visibility. */
+    private static void syncLeftContainerVisibility(Object injector, int visibility) {
+        if (injector == null) return;
+        Object expanding = ReflectHook.getObjectFieldSilently(injector, "mControlPanelExpand");
+        if (Boolean.TRUE.equals(expanding)) return;
+        View statusBar = (View) ReflectHook.getObjectFieldSilently(injector, "mStatusBar");
+        if (!(statusBar instanceof ViewGroup)) return;
+        View container = ((ViewGroup) statusBar).findViewWithTag(LEFT_ICONS_TAG);
+        if (container != null && container.getVisibility() != visibility) {
+            container.setVisibility(visibility);
+            ReflectHook.logD("[exec] leftIconsContainer visibility -> " + visibility);
+        }
+    }
+
+    /** Diagnostic: log container geometry, per-child state and internal primitive fields. */
+    private static void dumpContainerState(LinearLayout c, String when) {
+        if (!ReflectHook.debug) return;
+        StringBuilder sb = new StringBuilder("[diag] ").append(when)
+                .append(" w=").append(c.getWidth()).append(" h=").append(c.getHeight())
+                .append(" vis=").append(c.getVisibility())
+                .append(" ld=").append(c.getLayoutDirection())
+                .append(" children=").append(c.getChildCount());
+        for (int i = 0; i < c.getChildCount(); i++) {
+            View ch = c.getChildAt(i);
+            sb.append("\n  [").append(i).append("] ").append(ch.getClass().getSimpleName())
+                    .append(" tag=").append(ch.getTag())
+                    .append(" vis=").append(ch.getVisibility())
+                    .append(" w=").append(ch.getWidth())
+                    .append(" alpha=").append(ch.getAlpha())
+                    .append(" tx=").append(ch.getTranslationX());
+        }
+        ReflectHook.logD(sb.toString());
+        ReflectHook.dumpPrimitiveFields(c, LinearLayout.class, "[diag] " + when + " container fields:");
+    }
+
+    /** Diagnostic: dump right after the current event and again after layout/animations settle. */
+    private static void postStateDump(final LinearLayout c, final String when) {
+        if (!ReflectHook.debug) return;
+        c.post(new Runnable() {
+            @Override
+            public void run() {
+                dumpContainerState(c, when + " (post)");
+            }
+        });
+        c.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                dumpContainerState(c, when + " (+600ms)");
+            }
+        }, 600);
+    }
+
+    private static void teardownLeftIcons(View statusBarView, Map<View, LeftIconsHolder> holderMap) {
+        LeftIconsHolder holder = holderMap.remove(statusBarView);
+        if (holder == null) return;
+        try {
+            if (holder.injector != null) {
+                ReflectHook.callStaticMethodSilently(holder.injector.getClass(), "cancelAnimate", holder.iconContainer);
+            }
+            Object islandMonitor = ReflectHook.getObjectFieldSilently(holder.iconContainer, "_islandMonitor");
+            if (islandMonitor != null) {
+                Object stateListener = ReflectHook.getObjectFieldSilently(islandMonitor, "stateListener");
+                Object islandCtrl = ReflectHook.getObjectFieldSilently(islandMonitor, "islandController");
+                if (islandCtrl != null && stateListener != null) {
+                    ReflectHook.callMethodSilently(islandCtrl, "removeOnIslandStatusChangedListener", stateListener);
+                }
+            }
+            if (holder.iconController != null && holder.darkIconManager != null) {
+                ReflectHook.callMethodSilently(holder.iconController, "removeIconGroup", holder.darkIconManager);
+            }
+            ViewParent parent = holder.iconContainer.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(holder.iconContainer);
+            }
+        } catch (Throwable t) {
+            ReflectHook.logE("teardownLeftIcons failed", t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void setupLeftIconsForHome(
+            ClassLoader cl,
+            FrameLayout mStatusBar,
+            Object injector,
+            Object iconController,
+            Object darkIconDispatcher,
+            Object darkIconManagerFactory,
+            Method darkIconManagerCreateMethod,
+            HashSet<String> leftIcons,
+            ArrayList<String> leftBlockList,
+            ArrayList<String> keyguardRightBlockList,
+            Set<String> knownBlockedSlots,
+            Map<View, LeftIconsHolder> holderMap,
+            Class<?> statusBarIconViewCls,
+            Field fIconSpacing,
+            Field fIconViewBlocked,
+            Method mIsIconBlocked,
+            Field fIconViewIcon,
+            Field fSbIconDrawableIcon,
+            Field fSbIconLevel,
+            Method mGetSlot
+    ) {
+        if (mStatusBar == null || iconController == null) {
+            ReflectHook.logE("[move] setup skipped: statusBar=" + (mStatusBar != null)
+                    + " iconController=" + (iconController != null), null);
+            return;
+        }
+
+        // Tear down stale instance first (prevents duplicate containers / listeners across configuration or display rebinds)
+        teardownLeftIcons(mStatusBar, holderMap);
+        View orphan = mStatusBar.findViewWithTag(LEFT_ICONS_TAG);
+        if (orphan != null && orphan.getParent() instanceof ViewGroup) {
+            ((ViewGroup) orphan.getParent()).removeView(orphan);
+        }
+
+        Class<?> IconsContainer = ReflectHook.findClassIfExists("com.android.systemui.statusbar.views.MiuiStatusIconContainer", cl);
+        if (IconsContainer == null) {
+            ReflectHook.logE("[move] MiuiStatusIconContainer class not found", null);
+            return;
+        }
+        if (!classDumped) {
+            classDumped = true;
+            ReflectHook.dumpClassStructure(IconsContainer, "MiuiStatusIconContainer");
+        }
+
+        Object containerObj = ReflectHook.newInstanceSilently(IconsContainer, mStatusBar.getContext());
+        if (!(containerObj instanceof LinearLayout)) {
+            ReflectHook.logE("[move] MiuiStatusIconContainer(Context) instantiation failed", null);
+            return;
+        }
+        LinearLayout iconContainer = (LinearLayout) containerObj;
+        iconContainer.setTag(LEFT_ICONS_TAG);
+        iconContainer.setOrientation(LinearLayout.HORIZONTAL);
+        iconContainer.setGravity(Gravity.CENTER_VERTICAL);
+        iconContainer.setClipChildren(false);
+        iconContainer.setClipToPadding(false);
+        applyUniformIconSpacing(iconContainer, fIconSpacing, "setup");
+
+        if (leftBlockList.isEmpty()) {
+            populateBlockListsFromController(cl, mStatusBar, iconController, leftIcons, leftBlockList, keyguardRightBlockList);
+            knownBlockedSlots.clear();
+            knownBlockedSlots.addAll(leftBlockList);
+        }
+
+        // Invert direction relative to system direction so icons anchor right next to the clock
+        // and grow horizontally toward the center/Super Island side-by-side.
+        boolean systemRtl = isSystemLayoutRtl(mStatusBar);
+        iconContainer.setLayoutDirection(systemRtl ? View.LAYOUT_DIRECTION_LTR : View.LAYOUT_DIRECTION_RTL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        );
+        lp.gravity = Gravity.CENTER_VERTICAL;
+        iconContainer.setLayoutParams(lp);
+
+        LinearLayout leftContainer;
+        View dualRowLeft = mStatusBar.findViewWithTag("mStatusBarLeftContainer");
+        if (dualRowLeft instanceof LinearLayout) {
+            leftContainer = (LinearLayout) dualRowLeft;
+            leftContainer.addView(iconContainer);
+        } else {
+            View leftNotifyContainer = (View) ReflectHook.getObjectFieldSilently(mStatusBar, "mDripStatusBarNotificationIconArea");
+            if (leftNotifyContainer == null || !(leftNotifyContainer.getParent() instanceof LinearLayout)) {
+                ReflectHook.logE("[move] no left anchor: mDripStatusBarNotificationIconArea missing or parent not LinearLayout", null);
+                return;
+            }
+            leftContainer = (LinearLayout) leftNotifyContainer.getParent();
+            int insertIdx = Math.max(0, leftContainer.indexOfChild(leftNotifyContainer));
+            leftContainer.addView(iconContainer, insertIdx);
+        }
+
+        // Controller wiring is REQUIRED on HyperOS 4.0.4.0 (field-tested): without
+        // setAnimatorController the native appear/disappear Folme animations are lost.
+        // Bind animatorController & islandController BEFORE addIconGroup so onViewAdded() registers Folme & IslandMonitor.
+        Object animatorController = null;
+        ReflectHook.callMethodSilently(iconContainer, "setNeedLimitIcon", false);
+        animatorController = injector != null ? ReflectHook.getObjectFieldSilently(injector, "animatorController") : null;
+        Object islandController = injector != null ? ReflectHook.getObjectFieldSilently(injector, "islandController") : null;
+        if (animatorController != null) {
+            ReflectHook.callMethodSilently(iconContainer, "setAnimatorController", animatorController);
+        }
+        ReflectHook.callMethodSilently(iconContainer, "updateLayoutFrom", 0);
+        if (islandController != null) {
+            ReflectHook.callMethodSilently(iconContainer, "setIslandController", islandController, 0);
+        }
+
+        // Apply ignoredSlots BEFORE addIconGroup
+        ReflectHook.callMethodSilently(iconContainer, "setIgnoredSlots", new ArrayList<String>(leftBlockList));
+
+        Object darkIconManager = null;
+        Object dispatcher = darkIconDispatcher;
+        if (dispatcher == null && injector != null) {
+            dispatcher = ReflectHook.getObjectFieldSilently(injector, "darkIconDispatcher");
+        }
+        if (dispatcher == null) {
+            // Proven fallback (used by pengeek): MiuiPhoneStatusBarView.mDarkIconDispatcher
+            dispatcher = ReflectHook.getObjectFieldSilently(mStatusBar, "mDarkIconDispatcher");
+        }
+        if (dispatcher == null) {
+            ReflectHook.logE("[move] DarkIconDispatcher not captured", null);
+        }
+        if (darkIconManagerFactory != null && darkIconManagerCreateMethod != null && dispatcher != null) {
+            Class<?> locationCls = ReflectHook.findClassIfExists("com.android.systemui.statusbar.phone.StatusBarLocation", cl);
+            Object homeLocation = locationCls != null ? ReflectHook.getStaticObjectFieldSilently(locationCls, "HOME") : null;
+            if (homeLocation != null) {
+                try {
+                    darkIconManager = darkIconManagerCreateMethod.invoke(darkIconManagerFactory, iconContainer, homeLocation, dispatcher);
+                } catch (Throwable t) {
+                    ReflectHook.logE("DarkIconManager factory invoke failed", t);
+                }
+            } else {
+                ReflectHook.logE("[move] StatusBarLocation.HOME not found", null);
+            }
+        } else {
+            ReflectHook.logE("[move] DarkIconManager factory missing: factory=" + (darkIconManagerFactory != null)
+                    + " createMethod=" + (darkIconManagerCreateMethod != null), null);
+        }
+        if (darkIconManager == null) {
+            leftContainer.removeView(iconContainer);
+            return;
+        }
+
+        // CRITICAL: Populate DarkIconManager.mBlockList BEFORE addIconGroup
+        // so non-left slots are never inflated into leftIconsContainer.
+        ArrayList<String> managerBlockList = (ArrayList<String>) ReflectHook.getObjectFieldSilently(darkIconManager, "mBlockList");
+        if (managerBlockList != null) {
+            managerBlockList.clear();
+            managerBlockList.addAll(leftBlockList);
+        } else {
+            ReflectHook.callMethodSilently(darkIconManager, "setBlockList", new ArrayList<String>(leftBlockList));
+        }
+
+        ReflectHook.callMethodSilently(iconController, "addIconGroup", darkIconManager);
+
+        for (int i = 0; i < iconContainer.getChildCount(); i++) {
+            normalizeLeftIconView(iconContainer.getChildAt(i), statusBarIconViewCls,
+                    fIconViewBlocked, mIsIconBlocked, fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
+        }
+
+        LeftIconsHolder holder = new LeftIconsHolder(iconContainer, darkIconManager, iconController, injector, animatorController);
+        holderMap.put(mStatusBar, holder);
+        ReflectHook.logI("[move] Attached leftIconsContainer to HomeStatusBarView, parent="
+                + leftContainer.getClass().getSimpleName() + " children=" + leftContainer.getChildCount());
+        postStateDump(iconContainer, "attached");
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void install(final ClassLoader cl, final HashSet<String> leftIcons, boolean nativeMode) {
+        if (cl == null || leftIcons == null || leftIcons.isEmpty()) return;
+        nativeCompat = nativeMode;
+        ReflectHook.logI("[init] native compat mode = " + nativeCompat);
+
+        final ArrayList<String> leftBlockList = new ArrayList<String>();
+        final ArrayList<String> keyguardRightBlockList = new ArrayList<String>();
+        final Set<String> knownBlockedSlots = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+        final Map<View, LeftIconsHolder> holderMap = Collections.synchronizedMap(new WeakHashMap<View, LeftIconsHolder>());
+        // [0]=iconController, [1]=darkIconDispatcher, [2]=factory, [3]=createMethod, [4]=injector
+        final Object[] diRefs = new Object[5];
+
+        // Resolve hot-path reflection handles once so runtime hooks never re-scan classes/methods
+        final Class<?> iconsContainerCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.views.MiuiStatusIconContainer", cl);
+        final Class<?> displayableCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.StatusIconDisplayable", cl);
+        final Class<?> statusBarIconViewCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.StatusBarIconView", cl);
+        final Class<?> statusBarIconCls = ReflectHook.findClassIfExists(
+                "com.android.internal.statusbar.StatusBarIcon", cl);
+        final Class<?> islandMonitorCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.IslandMonitor$RealContainerIslandMonitor", cl);
+        final Class<?> islandControllerCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.StatusBarIslandControllerImpl", cl);
+        final Class<?> newStatusIconStateCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.views.NewStatusIconState", cl);
+        final Class<?> folmeViewStateCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.anim.MiuiStatusBarFolmeViewState", cl);
+        final Class<?> darkIconManagerCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.phone.ui.DarkIconManager", cl);
+        final Class<?> modernMobileViewCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.pipeline.mobile.ui.view.ModernStatusBarMobileView", cl);
+
+        final Field fIconSpacing = ReflectHook.resolveField(iconsContainerCls, "iconSpacing");
+        final Field fBatteryChanged = ReflectHook.resolveField(iconsContainerCls, "batteryChanged");
+        final Field fIslandWidthChanged = ReflectHook.resolveField(iconsContainerCls, "islandWidthChanged");
+        final Field fIslandAnimate = ReflectHook.resolveField(iconsContainerCls, "islandAnimate");
+        final Field fIgnoredSlots = ReflectHook.resolveField(iconsContainerCls, "ignoredSlots");
+        final Method mGetLayoutFrom = ReflectHook.resolveMethod(iconsContainerCls, "getLayoutFrom");
+
+        final Method mIsIconBlocked = ReflectHook.resolveMethod(displayableCls, "isIconBlocked");
+        final Method mGetSlot = ReflectHook.resolveMethod(displayableCls, "getSlot");
+
+        final Field fIconViewBlocked = ReflectHook.resolveField(statusBarIconViewCls, "mBlocked");
+        final Field fIconViewIcon = ReflectHook.resolveField(statusBarIconViewCls, "mIcon");
+        final Field fSbIconDrawableIcon = ReflectHook.resolveField(statusBarIconCls, "icon");
+        final Field fSbIconLevel = ReflectHook.resolveField(statusBarIconCls, "iconLevel");
+
+        final Field fDarkMgrBlockList = ReflectHook.resolveField(darkIconManagerCls, "mBlockList");
+
+        final Method mMonGetContainer = ReflectHook.resolveMethod(islandMonitorCls, "getContainer");
+        final Method mMonSetIslandShowing = ReflectHook.resolveMethod(islandMonitorCls, "setIslandShowing", boolean.class);
+        final Method mMonGetIslandController = ReflectHook.resolveMethod(islandMonitorCls, "getIslandController");
+        final Method mMonGetIslandWidth = ReflectHook.resolveMethod(islandMonitorCls, "getIslandWidth");
+        final Method mMonSetIslandWidth = ReflectHook.resolveMethod(islandMonitorCls, "setIslandWidth", int.class);
+        final Method mCtrlSupportTranslation = ReflectHook.resolveMethod(islandControllerCls, "supportIslandTranslation", int.class);
+        final Method mCtrlGetTranslationX = ReflectHook.resolveMethod(islandControllerCls, "getTranslationX");
+
+        final Field fOldParentWidth = ReflectHook.resolveField(newStatusIconStateCls, "oldParentWidth");
+        final Field fOldViewWidth = ReflectHook.resolveField(newStatusIconStateCls, "oldViewWidth");
+        final Method mResetToTranslationX = ReflectHook.resolveMethod(folmeViewStateCls, "resetToTranslationX", float.class, View.class);
+
+        // 1. Hook Dagger StatusBarIconList factory (in-place mutation of MiuiIconManagerUtils.RIGHT_BLOCK_LIST)
+        // HyperOS 4 / Android 17: this factory lives in statusbar.dagger (verified against working pengeek build);
+        // statusbar.phone is the pre-Android-16 location, kept as fallback.
+        MethodHook slotListHook = new MethodHook() {
+            @Override
+            protected void after(HookParam param) {
+                Object iconList = param.getResult();
+                ArrayList<String> allSlotNames = new ArrayList<String>();
+                ArrayList<Object> mSlots = iconList != null
+                        ? (ArrayList<Object>) ReflectHook.getObjectFieldSilently(iconList, "mSlots")
+                        : null;
+                if (mSlots != null) {
+                    for (Object slot : mSlots) {
+                        String name = (String) ReflectHook.getObjectFieldSilently(slot, "mName");
+                        if (name != null) allSlotNames.add(name);
+                    }
+                }
+                if (allSlotNames.isEmpty()) {
+                    // Fallback (pengeek approach): read config_statusBarIcons from the Context argument.
+                    Object[] args = param.getArgs();
+                    if (args != null && args.length > 0 && args[0] instanceof android.content.Context) {
+                        android.content.res.Resources res = ((android.content.Context) args[0]).getResources();
+                        int id = res.getIdentifier("config_statusBarIcons", "array", "com.android.systemui");
+                        if (id != 0) {
+                            allSlotNames.addAll(Arrays.asList(res.getStringArray(id)));
+                        }
+                    }
+                }
+                if (allSlotNames.isEmpty()) {
+                    ReflectHook.logE("[init] cannot resolve status bar slot names", null);
+                    return;
+                }
+                updateBlockListsAndKnown(cl, allSlotNames, leftIcons, leftBlockList, keyguardRightBlockList, knownBlockedSlots);
+            }
+        };
+        boolean slotFactoryHooked = ReflectHook.hookAllMethodsSilently(
+                "com.android.systemui.statusbar.dagger.CentralSurfacesDependenciesModule_ProvideStatusBarIconListFactory",
+                cl,
+                "provideStatusBarIconList",
+                slotListHook
+        );
+        if (!slotFactoryHooked) {
+            slotFactoryHooked = ReflectHook.hookAllMethodsSilently(
+                    "com.android.systemui.statusbar.phone.CentralSurfacesDependenciesModule_ProvideStatusBarIconListFactory",
+                    cl,
+                    "provideStatusBarIconList",
+                    slotListHook
+            );
+        }
+
+        // Legacy constructor fallback
+        if (!slotFactoryHooked) {
+            Class<?> iconListCls = ReflectHook.findClassIfExists("com.android.systemui.statusbar.phone.ui.StatusBarIconList", cl);
+            ReflectHook.hookConstructorSilently(iconListCls, new Class<?>[]{String[].class}, new MethodHook() {
+                @Override
+                protected void before(HookParam param) {
+                    String[] arr = (String[]) param.getArgs()[0];
+                    if (arr == null) return;
+                    updateBlockListsAndKnown(cl, Arrays.asList(arr), leftIcons, leftBlockList, keyguardRightBlockList, knownBlockedSlots);
+                }
+            });
+        }
+
+        // 2. Dynamic slot allowlist guard (O(1) fast path for already-known blocked slots)
+        ReflectHook.hookMethodSilently(
+                "com.android.systemui.statusbar.phone.ui.StatusBarIconList",
+                cl,
+                "findOrInsertSlot",
+                String.class,
+                new MethodHook() {
+                    @Override
+                    protected void after(HookParam param) {
+                        String slotName = (String) param.getArgs()[0];
+                        if (slotName == null || leftIcons.contains(slotName) || knownBlockedSlots.contains(slotName)) {
+                            return;
+                        }
+                        knownBlockedSlots.add(slotName);
+                        if (!leftBlockList.contains(slotName)) {
+                            leftBlockList.add(slotName);
+                        }
+                        synchronized (holderMap) {
+                            for (LeftIconsHolder holder : holderMap.values()) {
+                                if (holder == null) continue;
+                                ArrayList<String> mgrBlock = fDarkMgrBlockList != null
+                                        ? (ArrayList<String>) ReflectHook.getFieldValueSilently(fDarkMgrBlockList, holder.darkIconManager)
+                                        : (ArrayList<String>) ReflectHook.getObjectFieldSilently(holder.darkIconManager, "mBlockList");
+                                if (mgrBlock != null && !mgrBlock.contains(slotName)) {
+                                    mgrBlock.add(slotName);
+                                }
+                                List<String> ignoredSlots = fIgnoredSlots != null
+                                        ? (List<String>) ReflectHook.getFieldValueSilently(fIgnoredSlots, holder.iconContainer)
+                                        : (List<String>) ReflectHook.getObjectFieldSilently(holder.iconContainer, "ignoredSlots");
+                                if (ignoredSlots != null && !ignoredSlots.contains(slotName)) {
+                                    ignoredSlots.add(slotName);
+                                }
+                            }
+                        }
+                    }
+                }
+        );
+
+        // 2b. Diagnostic (debug mode ONLY, filtered to leftIcons slots only so normal runs have zero overhead)
+        if (ReflectHook.debug) {
+            MethodHook iconChangeHook = new MethodHook() {
+                @Override
+                protected void after(HookParam param) {
+                    if (!ReflectHook.debug) return;
+                    Object[] args = param.getArgs();
+                    String slot = (args != null && args.length > 0 && args[0] instanceof String) ? (String) args[0] : "?";
+                    if (!leftIcons.contains(slot)) return;
+                    String name = param.getMember().getName();
+                    ReflectHook.logD("[icon] " + name + " slot=" + slot);
+                    synchronized (holderMap) {
+                        for (LeftIconsHolder h : holderMap.values()) {
+                            if (h != null) postStateDump(h.iconContainer, name + " " + slot);
+                        }
+                    }
+                }
+            };
+            for (String implName : new String[]{
+                    "com.android.systemui.statusbar.phone.ui.StatusBarIconControllerImpl",
+                    "com.android.systemui.statusbar.phone.StatusBarIconControllerImpl"}) {
+                Class<?> implCls = ReflectHook.findClassIfExists(implName, cl);
+                if (implCls == null) continue;
+                ReflectHook.hookAllMethodsSilently(implCls, "setIcon", iconChangeHook);
+                ReflectHook.hookAllMethodsSilently(implCls, "removeIcon", iconChangeHook);
+                break;
+            }
+        }
+
+        // 3. Dynamically capture Dagger DI instances.
+        // HyperOS 4 / Android 17 (verified against working pengeek build): the StatusBarRoot composable lives in
+        // pipeline.shared.ui.composable, and the DI objects (StatusBarIconController / DarkIconDispatcher /
+        // DarkIconManager SwitchingProvider) are captured as fields of the desugared content lambda
+        // StatusBarRootKt$$ExternalSyntheticLambdaN. The lambda returns the status bar FrameLayout, so its
+        // after-hook is also the correct point to attach the left container (bind() has already run inside it).
+        final Class<?> iconControllerCls = ReflectHook.findClassIfExists("com.android.systemui.statusbar.phone.ui.StatusBarIconController", cl);
+        final Class<?> darkDispatcherCls = ReflectHook.findClassIfExists("com.android.systemui.plugins.DarkIconDispatcher", cl);
+
+        MethodHook lambdaHook = new MethodHook() {
+            @Override
+            protected void after(HookParam param) {
+                if (diRefs[0] == null || diRefs[1] == null || diRefs[2] == null) {
+                    captureDiFromFields(param.getThisObject(), diRefs, cl);
+                }
+                Object result = param.getResult();
+                if (!(result instanceof FrameLayout)) return;
+                FrameLayout statusBar = (FrameLayout) result;
+                LeftIconsHolder existing = holderMap.get(statusBar);
+                if (existing != null && existing.iconContainer.getParent() != null) return;
+                ReflectHook.logI("[exec] StatusBarRoot content lambda returned statusBar view; attaching left icons");
+                setupLeftIconsForHome(
+                        cl, statusBar, diRefs[4], diRefs[0], diRefs[1], diRefs[2],
+                        (Method) diRefs[3], leftIcons, leftBlockList, keyguardRightBlockList,
+                        knownBlockedSlots, holderMap, statusBarIconViewCls, fIconSpacing,
+                        fIconViewBlocked, mIsIconBlocked, fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot
+                );
+            }
+        };
+        boolean lambdaHooked = false;
+        for (int n = 0; n <= 9; n++) {
+            String lambdaName = "com.android.systemui.statusbar.pipeline.shared.ui.composable.StatusBarRootKt$$ExternalSyntheticLambda" + n;
+            Class<?> lambdaCls = ReflectHook.findClassIfExists(lambdaName, cl);
+            if (lambdaCls == null) continue;
+            // Only hook lambdas that actually capture the DI objects we need.
+            boolean capturesDi = ReflectHook.findFieldByTypeName(lambdaCls, "StatusBarIconController") != null
+                    || ReflectHook.findFieldByTypeName(lambdaCls, "DarkIconDispatcher") != null
+                    || ReflectHook.findFieldByTypeName(lambdaCls, "SwitchingProvider") != null;
+            if (!capturesDi) continue;
+            if (ReflectHook.hookAllMethodsSilently(lambdaCls, "invoke", lambdaHook)) {
+                lambdaHooked = true;
+                ReflectHook.logI("[register] DI capture lambda hooked: " + lambdaName);
+            }
+        }
+        if (!lambdaHooked) {
+            ReflectHook.logE("[register] no StatusBarRootKt content lambda found; relying on binder fallback", null);
+        }
+
+        // Legacy fallback (pre-Android-16 location): capture DI from StatusBarRoot arguments directly.
+        ReflectHook.hookAllMethodsSilently(
+                "com.android.systemui.statusbar.core.StatusBarRootKt",
+                cl,
+                "StatusBarRoot",
+                new MethodHook() {
+                    @Override
+                    protected void before(HookParam param) {
+                        Object[] args = param.getArgs();
+                        if (args == null) return;
+                        for (Object arg : args) {
+                            if (arg == null) continue;
+                            if (diRefs[0] == null && iconControllerCls != null && iconControllerCls.isInstance(arg)) {
+                                diRefs[0] = arg;
+                            } else if (diRefs[1] == null && darkDispatcherCls != null && darkDispatcherCls.isInstance(arg)) {
+                                diRefs[1] = arg;
+                            } else if (diRefs[2] == null) {
+                                Method createM = findDarkIconManagerCreateMethod(arg.getClass(), cl);
+                                if (createM != null) {
+                                    diRefs[2] = arg;
+                                    diRefs[3] = createM;
+                                }
+                            }
+                        }
+                    }
+                }
+        );
+
+        // Backup capture of StatusBarIconController from HomeStatusBarIconBlockListBinder.bind
+        ReflectHook.hookAllMethodsSilently(
+                "com.android.systemui.statusbar.pipeline.shared.ui.binder.HomeStatusBarIconBlockListBinder",
+                cl,
+                "bind",
+                new MethodHook() {
+                    @Override
+                    protected void before(HookParam param) {
+                        Object[] args = param.getArgs();
+                        if (args != null && args.length >= 4 && args[3] != null && diRefs[0] == null) {
+                            diRefs[0] = args[3];
+                        }
+                    }
+                }
+        );
+
+        // 4. Bind / Unbind lifecycle on HomeStatusBarViewBinderImpl & HomeStatusBarViewBinderInjector
+        ReflectHook.hookAllMethodsSilently(
+                "com.android.systemui.statusbar.pipeline.shared.ui.binder.HomeStatusBarViewBinderImpl",
+                cl,
+                "bind",
+                new MethodHook() {
+                    @Override
+                    protected void after(HookParam param) {
+                        Object[] args = param.getArgs();
+                        if (args == null || args.length == 0 || !(args[0] instanceof FrameLayout)) return;
+                        FrameLayout mStatusBar = (FrameLayout) args[0];
+                        Object injector = ReflectHook.getObjectFieldSilently(param.getThisObject(), "mInjector");
+                        if (injector != null) {
+                            diRefs[4] = injector;
+                        }
+                        // Primary attach happens in the StatusBarRoot content lambda after-hook (bind runs
+                        // inside that lambda, so DI refs are not yet captured here on first bind).
+                        // This covers re-binds where DI refs are already available.
+                        LeftIconsHolder existing = holderMap.get(mStatusBar);
+                        if (existing != null && existing.iconContainer.getParent() != null) return;
+                        if (diRefs[0] == null || diRefs[2] == null) {
+                            ReflectHook.logI("[exec] HomeStatusBarViewBinderImpl.bind fired; DI not ready yet, waiting for lambda hook");
+                            return;
+                        }
+                        setupLeftIconsForHome(
+                                cl,
+                                mStatusBar,
+                                injector != null ? injector : diRefs[4],
+                                diRefs[0],
+                                diRefs[1],
+                                diRefs[2],
+                                (Method) diRefs[3],
+                                leftIcons,
+                                leftBlockList,
+                                keyguardRightBlockList,
+                                knownBlockedSlots,
+                                holderMap,
+                                statusBarIconViewCls,
+                                fIconSpacing,
+                                fIconViewBlocked,
+                                mIsIconBlocked,
+                                fIconViewIcon,
+                                fSbIconDrawableIcon,
+                                fSbIconLevel,
+                                mGetSlot
+                        );
+                    }
+                }
+        );
+
+        ReflectHook.hookAllMethodsSilently(
+                "com.android.systemui.statusbar.pipeline.shared.ui.binder.HomeStatusBarViewBinderInjector",
+                cl,
+                "onUnbind",
+                new MethodHook() {
+                    @Override
+                    protected void before(HookParam param) {
+                        View mStatusBar = (View) ReflectHook.getObjectFieldSilently(param.getThisObject(), "mStatusBar");
+                        if (mStatusBar != null) {
+                            teardownLeftIcons(mStatusBar, holderMap);
+                        }
+                    }
+                }
+        );
+
+        // Sync visibility with HomeStatusBarViewBinderInjector hide/show.
+        // Proven approach (pengeek): toggle container visibility directly unless the control panel is expanding.
+        ReflectHook.hookMethodSilently(
+                "com.android.systemui.statusbar.pipeline.shared.ui.binder.HomeStatusBarViewBinderInjector",
+                cl,
+                "hideEndSideContent",
+                boolean.class,
+                new MethodHook() {
+                    @Override
+                    protected void after(HookParam param) {
+                        syncLeftContainerVisibility(param.getThisObject(), View.INVISIBLE);
+                    }
+                }
+        );
+
+        ReflectHook.hookMethodSilently(
+                "com.android.systemui.statusbar.pipeline.shared.ui.binder.HomeStatusBarViewBinderInjector",
+                cl,
+                "showEndSideContent",
+                boolean.class,
+                new MethodHook() {
+                    @Override
+                    protected void after(HookParam param) {
+                        syncLeftContainerVisibility(param.getThisObject(), View.VISIBLE);
+                    }
+                }
+        );
+
+        // Keep direction, iconSpacing, & animation controller synced on attach
+        ReflectHook.hookMethodSilently(
+                "com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView",
+                cl,
+                "onAttachedToWindow",
+                new MethodHook() {
+                    @Override
+                    protected void after(HookParam param) {
+                        FrameLayout mStatusBar = (FrameLayout) param.getThisObject();
+                        LeftIconsHolder holder = holderMap.get(mStatusBar);
+                        if (holder != null) {
+                            boolean systemRtl = isSystemLayoutRtl(mStatusBar);
+                            int targetDir = systemRtl ? View.LAYOUT_DIRECTION_LTR : View.LAYOUT_DIRECTION_RTL;
+                            if (holder.iconContainer.getLayoutDirection() != targetDir) {
+                                holder.iconContainer.setLayoutDirection(targetDir);
+                            }
+                            applyUniformIconSpacing(holder.iconContainer, fIconSpacing, "attachedToWindow");
+                            if (holder.animatorController != null) {
+                                ReflectHook.callMethodSilently(holder.iconContainer, "setAnimatorController", holder.animatorController);
+                            }
+                            ReflectHook.callMethodSilently(holder.iconContainer, "updateLayoutFrom", 0);
+                        }
+                    }
+                }
+        );
+
+        // 4b. Keep leftIconsContainer spacing/direction uniform, optically trim added/updated
+        // child drawables, and toggle clock-side padding (0 px when no left icons are visible).
+        if (iconsContainerCls != null) {
+            MethodHook dimensSanitizeHook = new MethodHook() {
+                @Override
+                protected void after(HookParam param) {
+                    Object self = param.getThisObject();
+                    if (!(self instanceof LinearLayout)) return;
+                    LinearLayout c = (LinearLayout) self;
+                    if (!isLeftContainer(c)) return;
+                    boolean systemRtl = isSystemLayoutRtl(c);
+                    int targetDir = systemRtl ? View.LAYOUT_DIRECTION_LTR : View.LAYOUT_DIRECTION_RTL;
+                    if (c.getLayoutDirection() != targetDir) {
+                        c.setLayoutDirection(targetDir);
+                    }
+                    applyUniformIconSpacing(c, fIconSpacing, param.getMember().getName());
+                }
+            };
+            HashSet<String> hookedReloadNames = new HashSet<String>();
+            for (Method m : iconsContainerCls.getDeclaredMethods()) {
+                String mName = m.getName();
+                if (mName.startsWith("reloadDimens") && hookedReloadNames.add(mName)) {
+                    ReflectHook.hookAllMethodsSilently(iconsContainerCls, mName, dimensSanitizeHook);
+                }
+            }
+            ReflectHook.hookMethodSilently(iconsContainerCls, "onConfigurationChanged", Configuration.class, dimensSanitizeHook);
+
+            ReflectHook.hookMethodSilently(
+                    iconsContainerCls,
+                    "onMeasure",
+                    int.class,
+                    int.class,
+                    new MethodHook() {
+                        @Override
+                        protected void before(HookParam param) {
+                            Object self = param.getThisObject();
+                            if (!(self instanceof LinearLayout) || !isLeftContainer((View) self)) return;
+                            LinearLayout c = (LinearLayout) self;
+                            int count = c.getChildCount();
+                            for (int i = 0; i < count; i++) {
+                                View ch = c.getChildAt(i);
+                                if (ch instanceof ImageView && !isChildBlocked(ch, fIconViewBlocked, mIsIconBlocked)) {
+                                    Drawable d = ((ImageView) ch).getDrawable();
+                                    if (d != null && !(d instanceof OpticalTrimDrawable) && !CHECKED_NO_TRIM.containsKey(d)) {
+                                        normalizeLeftIconView(ch, statusBarIconViewCls,
+                                                fIconViewBlocked, mIsIconBlocked,
+                                                fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
+                                    }
+                                }
+                            }
+                            applyUniformIconSpacing(c, fIconSpacing, "onMeasure");
+                            if (c.getPaddingStart() != 0 || c.getPaddingEnd() != 0
+                                    || c.getPaddingTop() != 0 || c.getPaddingBottom() != 0) {
+                                c.setPaddingRelative(0, 0, 0, 0);
+                            }
+                        }
+
+                        @Override
+                        protected void after(HookParam param) {
+                            if (!ReflectHook.debug) return;
+                            Object self = param.getThisObject();
+                            if (self instanceof LinearLayout && isLeftContainer((View) self)) {
+                                LinearLayout c = (LinearLayout) self;
+                                ReflectHook.logD("[diag] native onMeasure w=" + c.getMeasuredWidth()
+                                        + " h=" + c.getMeasuredHeight()
+                                        + " padEnd=" + c.getPaddingEnd()
+                                        + " iconSpacing=" + ReflectHook.getIntFieldSilently(c, "iconSpacing", -1)
+                                        + " children=" + c.getChildCount());
+                            }
+                        }
+                    }
+            );
+        }
+
+        // 5. Super Island automatic avoidance for leftIconsContainer (left-side mirror geometry).
+        // Experimental mode only: in native compat mode the stock container handles avoidance itself.
+        final int[] locBuf = new int[2];
+        if (!nativeCompat && islandMonitorCls != null) ReflectHook.hookMethodSilently(
+                islandMonitorCls,
+                "updateContainerSize",
+                Rect.class,
+                boolean.class,
+                boolean.class,
+                new MethodHook() {
+                    @Override
+                    protected void before(HookParam param) {
+                        Object monitor = param.getThisObject();
+                        Object containerObj;
+                        try {
+                            containerObj = mMonGetContainer != null
+                                    ? mMonGetContainer.invoke(monitor)
+                                    : ReflectHook.callMethodQuietly(monitor, "getContainer");
+                        } catch (Throwable ignored) {
+                            return;
+                        }
+                        if (!(containerObj instanceof LinearLayout)) return;
+                        LinearLayout container = (LinearLayout) containerObj;
+                        if (!isLeftContainer(container)) return;
+
+                        Rect islandRect = (Rect) param.getArgs()[0];
+                        boolean animate = (boolean) param.getArgs()[1];
+                        boolean requestLayout = (boolean) param.getArgs()[2];
+
+                        boolean showing = (islandRect != null && !islandRect.isEmpty());
+                        try {
+                            if (mMonSetIslandShowing != null) {
+                                mMonSetIslandShowing.invoke(monitor, showing);
+                            } else {
+                                ReflectHook.callMethodSilently(monitor, "setIslandShowing", showing);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+
+                        int newWidth;
+                        int containerWidth = container.getWidth();
+                        if (containerWidth == 0 || !showing) {
+                            newWidth = -1;
+                        } else {
+                            getLocationNoTransform(container, locBuf);
+                            int pad = 0;
+                            try {
+                                Resources res = container.getResources();
+                                int resId = islandPadResId;
+                                if (resId == -1) {
+                                    resId = res.getIdentifier("status_bar_island_padding", "dimen", container.getContext().getPackageName());
+                                    islandPadResId = resId;
+                                }
+                                if (resId > 0) {
+                                    pad = res.getDimensionPixelSize(resId);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+
+                            int tx = 0;
+                            try {
+                                Object islandController = mMonGetIslandController != null
+                                        ? mMonGetIslandController.invoke(monitor)
+                                        : ReflectHook.callMethodQuietly(monitor, "getIslandController");
+                                if (islandController != null) {
+                                    Object fromObj = mGetLayoutFrom != null
+                                            ? mGetLayoutFrom.invoke(container)
+                                            : ReflectHook.callMethodQuietly(container, "getLayoutFrom");
+                                    int from = (fromObj instanceof Integer) ? (Integer) fromObj : 0;
+                                    Object supportObj = mCtrlSupportTranslation != null
+                                            ? mCtrlSupportTranslation.invoke(islandController, from)
+                                            : ReflectHook.callMethodQuietly(islandController, "supportIslandTranslation", from);
+                                    if (Boolean.TRUE.equals(supportObj)) {
+                                        Object txObj = mCtrlGetTranslationX != null
+                                                ? mCtrlGetTranslationX.invoke(islandController)
+                                                : ReflectHook.callMethodQuietly(islandController, "getTranslationX");
+                                        if (txObj instanceof Integer) {
+                                            tx = (Integer) txObj;
+                                        }
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+
+                            boolean parentRtl = isSystemLayoutRtl(container);
+                            if (!parentRtl) {
+                                newWidth = (locBuf[0] + containerWidth) - (islandRect.left - pad) - tx;
+                            } else {
+                                newWidth = (islandRect.right + pad) - locBuf[0] + tx;
+                            }
+                            if (newWidth <= 0) {
+                                newWidth = -1;
+                            }
+                        }
+
+                        int oldWidth = -1;
+                        try {
+                            Object oldWidthObj = mMonGetIslandWidth != null
+                                    ? mMonGetIslandWidth.invoke(monitor)
+                                    : ReflectHook.callMethodQuietly(monitor, "getIslandWidth");
+                            if (oldWidthObj instanceof Integer) {
+                                oldWidth = (Integer) oldWidthObj;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (ReflectHook.debug) {
+                            ReflectHook.logD("[diag] island updateContainerSize: showing=" + showing
+                                    + " containerW=" + containerWidth + " newWidth=" + newWidth
+                                    + " oldWidth=" + oldWidth + " islandRect=" + islandRect);
+                        }
+                        if (newWidth != oldWidth) {
+                            try {
+                                if (mMonSetIslandWidth != null) {
+                                    mMonSetIslandWidth.invoke(monitor, newWidth);
+                                } else {
+                                    ReflectHook.callMethodSilently(monitor, "setIslandWidth", newWidth);
+                                }
+                                if (fIslandWidthChanged != null) {
+                                    fIslandWidthChanged.setBoolean(container, true);
+                                } else {
+                                    ReflectHook.setBooleanFieldSilently(container, "islandWidthChanged", true);
+                                }
+                                if (fIslandAnimate != null) {
+                                    fIslandAnimate.setBoolean(container, animate);
+                                } else {
+                                    ReflectHook.setBooleanFieldSilently(container, "islandAnimate", animate);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            if (requestLayout) {
+                                container.requestLayout();
+                            }
+                        }
+                        param.returnAndSkip(null);
+                    }
+                }
+        );
+
+        // 6. Native Folme animation fixes for inverted LayoutDirection (experimental mode only)
+        if (!nativeCompat && newStatusIconStateCls != null) {
+        ReflectHook.hookMethodSilently(
+                newStatusIconStateCls,
+                "correctTranslationX",
+                int.class,
+                View.class,
+                new MethodHook() {
+                    @Override
+                    protected void before(HookParam param) {
+                        View view = (View) param.getArgs()[1];
+                        if (view == null) return;
+                        ViewParent p = view.getParent();
+                        if (!(p instanceof View) || !isLeftContainer((View) p)) return;
+                        View parent = (View) p;
+
+                        int newParentWidth = (int) param.getArgs()[0];
+                        boolean systemRtl = isSystemLayoutRtl(parent);
+                        int delta = 0;
+                        try {
+                            if (systemRtl) {
+                                int oldParentWidth = fOldParentWidth != null
+                                        ? fOldParentWidth.getInt(param.getThisObject())
+                                        : ReflectHook.getIntFieldSilently(param.getThisObject(), "oldParentWidth", newParentWidth);
+                                delta = newParentWidth - oldParentWidth;
+                            } else if (modernMobileViewCls != null && modernMobileViewCls.isInstance(view)) {
+                                int oldViewWidth = fOldViewWidth != null
+                                        ? fOldViewWidth.getInt(param.getThisObject())
+                                        : ReflectHook.getIntFieldSilently(param.getThisObject(), "oldViewWidth", view.getWidth());
+                                delta = oldViewWidth - view.getWidth();
+                            }
+                            if (delta != 0) {
+                                if (mResetToTranslationX != null) {
+                                    mResetToTranslationX.invoke(null, (float) delta, view);
+                                } else if (folmeViewStateCls != null) {
+                                    ReflectHook.callStaticMethodSilently(folmeViewStateCls, "resetToTranslationX", (float) delta, view);
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        param.returnAndSkip(null);
+                    }
+                }
+        );
+        }
+
+        // Always keep iconSpacing uniform on onLayout; set batteryChanged=true only when bounds changed
+        if (iconsContainerCls != null) ReflectHook.hookMethodSilently(
+                iconsContainerCls,
+                "onLayout",
+                boolean.class,
+                int.class,
+                int.class,
+                int.class,
+                int.class,
+                new MethodHook() {
+                    @Override
+                    protected void before(HookParam param) {
+                        Object self = param.getThisObject();
+                        if (!(self instanceof LinearLayout)) return;
+                        LinearLayout container = (LinearLayout) self;
+                        if (!isLeftContainer(container)) return;
+                        applyUniformIconSpacing(container, fIconSpacing, "onLayout");
+                        if (!nativeCompat && Boolean.TRUE.equals(param.getArgs()[0])) {
+                            if (fBatteryChanged != null) {
+                                try {
+                                    fBatteryChanged.setBoolean(container, true);
+                                } catch (Throwable ignored) {
+                                }
+                            } else {
+                                ReflectHook.setBooleanFieldSilently(container, "batteryChanged", true);
+                            }
+                        }
+                    }
+                }
+        );
+
+        // 7. Restore right-side blocklist on lockscreen (KeyguardStatusBarViewController)
+        ReflectHook.hookMethodSilently(
+                "com.android.systemui.statusbar.phone.KeyguardStatusBarViewController",
+                cl,
+                "onViewAttached",
+                new MethodHook() {
+                    @Override
+                    protected void after(HookParam param) {
+                        Object kgView = ReflectHook.getObjectFieldSilently(param.getThisObject(), "mView");
+                        if (kgView == null) return;
+                        Object mTintedIconManager = ReflectHook.getObjectFieldSilently(kgView, "mTintedIconManager");
+                        if (mTintedIconManager == null) return;
+                        ArrayList<String> mBlockList = (ArrayList<String>) ReflectHook.getObjectFieldSilently(mTintedIconManager, "mBlockList");
+                        if (mBlockList != null) {
+                            mBlockList.clear();
+                            mBlockList.addAll(keyguardRightBlockList);
+                        }
+                        Object controller = ReflectHook.getObjectFieldSilently(mTintedIconManager, "mController");
+                        if (controller == null) {
+                            controller = ReflectHook.getObjectFieldSilently(kgView, "mIconController");
+                        }
+                        if (controller != null) {
+                            ReflectHook.callMethodSilently(controller, "refreshIconGroup", mTintedIconManager);
+                        }
+                    }
+                }
+        );
+
+        ReflectHook.logI("[register] hooks installed for slots=" + leftIcons
+                + " slotFactoryHooked=" + slotFactoryHooked + " lambdaHooked=" + lambdaHooked);
+    }
+}
