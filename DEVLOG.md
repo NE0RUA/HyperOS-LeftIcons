@@ -95,3 +95,18 @@
    - 锁屏右侧图标完整性（确认未误膨胀隐藏槽位）。
    - 超级岛展开/收起避让、Folme 进退场与平移动画、控制面板显隐同步、方向/字号/暗色切换重绑。
 4. **发版收尾**：真机验证稳定后，递增 `src/app/build.gradle` 的 `versionCode` / `versionName` 与 `LeftIconsModule.java` 日志版本号，使用原发布证书执行 `assembleRelease` 与 `apksigner verify`。
+
+---
+
+## 2026-12-22（续）— `LSPosed_20261222_223317.zip` 复核、补充修复与 `v1.0.10` 发版
+
+- **版本状态**：已递增至 `v1.0.10`（`versionCode 11`），使用新发布签名证书（SHA-256：`9B:B7:3F:0D:60:80:3F:21:25:3D:E0:CF:F1:39:8F:16:B8:8F:59:AB:8A:18:C7:4B:A1:7D:89:E1:A5:70:5D:90`）。旧版升级需先卸载再安装。
+- **日志复核新增结论**：
+  - 日志中全部 37 个 `com.android.systemui` 进程均运行 `v1.0.9`，尚未包含 `d9a9966`。
+  - 早间 7 次崩溃（`14740`、`9477`–`12333`）距最后一次 `[trim]` 为 `0.60s ~ 1.91s`；晚间 6 次崩溃（`22136`–`30485`）**无第二次 `[trim]`**，距 `[move] Attached` 为 `5.72s ~ 6.79s`。说明第二次 `[trim]` 非必现条件，崩溃发生在锁屏亮屏启动布局窗口。
+  - `modules_config.db` 确认 `com.android.systemui` 作用域下同时启用 10 个模块（含 `com.moting.linkgo`，其加载时报错）。
+- **补充修复（`LeftIconsHook.java`）**：
+  - 抽取 `shouldNormalizeChild(...)`，在 `onMeasure` 与 `scheduleNormalizeContainer` 统一排除 `AnimationDrawable` 与非 `StatusBarIconView` `ImageView`，避免每帧重复调度。
+  - `onMeasure` 调度前补充 `c.getParent() == null` 检查。
+  - 以 `STATUS_BAR_GEN` 锁保护 `PENDING_SETUP` 与 `STATUS_BAR_GEN` 的原子更新（`scheduleSetupLeftIcons`、`clearPending`、执行体、`onUnbind`）。
+- **待真机验证**：按上方第 5 节执行锁屏亮屏连续重启压测；若仍出现 `FrameLayout.layoutChildren(303)` NPE，仅保留本模块做二分排查。

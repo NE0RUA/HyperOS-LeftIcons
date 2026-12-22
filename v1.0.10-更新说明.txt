@@ -1,0 +1,44 @@
+HyperOS 状态栏图标左移 v1.0.10（versionCode 11）更新说明
+=====================================================
+
+【重要安装提示：更换了发布签名证书】
+- 本版本（v1.0.10）使用全新签名证书打包（SHA-256: 9BB73F0D60803F21253DE0CFF1398F16B88F59AB8A18C74BA17D89E1A5705D90），
+  与 v1.0.9 及更早版本签名不同。
+- **升级前必须先卸载旧版**，再安装 HyperOS-LeftIcons-1.0.10.apk，并在 LSPosed 中重新勾选作用域
+  com.android.systemui、重新配置开关后重启手机。
+
+一、主要变更（针对 HyperOS 4 / Android 17 启动崩溃排查与线程/布局安全加固）
+
+1. 合入远端加固提交 d9a9966：
+   - 将光学裁剪（OpticalTrimDrawable）、lp 宽度调整和容器 padding 归零移出 onMeasure，
+     经 postOutsideLayout 去重延迟至测量/布局遍历外执行。
+   - 为 normalizeLeftIconView、setup/teardown、dimensSanitizeHook、onAttachedToWindow、
+     可见性同步与超级岛 requestLayout 增加主线程与 isInLayoutHierarchy 保护。
+   - StatusBarRoot lambda / bind / onUnbind 生命周期去重串行化（STATUS_BAR_GEN 代际号 +
+     IS_SETTING_UP 重入保护 + injector.mStatusBar 归一）。
+   - KeyguardStatusBarViewController.onViewAttached 增加空名单、同引用与集合无变化跳过，
+     并将 refreshIconGroup 延迟至布局外且检查 isAttachedToWindow()。
+   - 共享 blocklist 引入 BLOCK_LIST_LOCK 与一次性原始 RIGHT_BLOCK_LIST 快照；diRefs 改用
+     AtomicReferenceArray；locBuf 改为 ThreadLocal。
+
+2. 基于 LSPosed_20261222_223317.zip 复核后的补充修复：
+   - 抽取 shouldNormalizeChild(...)，在 onMeasure 与 scheduleNormalizeContainer 中统一排除
+     AnimationDrawable 与非 StatusBarIconView ImageView，修复此前无法加入 CHECKED_NO_TRIM
+     可能导致的每帧无限重投递问题。
+   - onMeasure 调度延迟规范化前增加 c.getParent() == null 保护。
+   - 使用 STATUS_BAR_GEN 同步锁原子更新 PENDING_SETUP 与 STATUS_BAR_GEN，消除跨线程
+     代际号竞态。
+
+二、日志复核补充结论
+- LSPosed_20261222_223317.zip 内全部 37 个 com.android.systemui 进程均运行 v1.0.9，
+  尚未包含上述加固。
+- 13 条崩溃堆栈均为 FrameLayout.layoutChildren(FrameLayout.java:303) 空子 View NPE，
+  且晚间 6 次崩溃在无第二次 [trim] 时仍发生（距 Attached 5.72s~6.79s）。
+- 本模块未直接修改任何 FrameLayout 子视图；若升级 v1.0.10 后仍复现该 NPE，
+  请在 LSPosed 中仅保留 HyperOS-LeftIcons 做二分排查（当前日志中共有 10 个模块
+  同时作用于 com.android.systemui）。
+
+三、验证状态
+- 已完成签名 Release APK 构建与 apksigner verify 校验（v2 签名）。
+- 真机回归待验证：锁屏亮屏条件下连续重启 com.android.systemui 15~20 次压测、
+  多图标顺序/等距视觉效果、锁屏右侧图标完整性及超级岛避让动画。

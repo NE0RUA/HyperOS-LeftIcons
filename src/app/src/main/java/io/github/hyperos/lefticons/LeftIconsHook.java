@@ -697,6 +697,22 @@ public final class LeftIconsHook {
         }
     }
 
+    private static boolean shouldNormalizeChild(
+            View ch,
+            Class<?> statusBarIconViewCls,
+            Field fIconViewBlocked,
+            Method mIsIconBlocked
+    ) {
+        if (!(ch instanceof ImageView)) return false;
+        if (statusBarIconViewCls != null && !statusBarIconViewCls.isInstance(ch)) return false;
+        if (isChildBlocked(ch, fIconViewBlocked, mIsIconBlocked)) return false;
+        Drawable d = ((ImageView) ch).getDrawable();
+        return d != null
+                && !(d instanceof OpticalTrimDrawable)
+                && !(d instanceof AnimationDrawable)
+                && !CHECKED_NO_TRIM.containsKey(d);
+    }
+
     private static void scheduleNormalizeContainer(
             final LinearLayout container,
             final Class<?> statusBarIconViewCls,
@@ -730,13 +746,10 @@ public final class LeftIconsHook {
                 int count = c.getChildCount();
                 for (int i = 0; i < count; i++) {
                     View ch = c.getChildAt(i);
-                    if (ch instanceof ImageView && !isChildBlocked(ch, fIconViewBlocked, mIsIconBlocked)) {
-                        Drawable d = ((ImageView) ch).getDrawable();
-                        if (d != null && !(d instanceof OpticalTrimDrawable) && !CHECKED_NO_TRIM.containsKey(d)) {
-                            normalizeLeftIconView(ch, statusBarIconViewCls,
-                                    fIconViewBlocked, mIsIconBlocked,
-                                    fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
-                        }
+                    if (shouldNormalizeChild(ch, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked)) {
+                        normalizeLeftIconView(ch, statusBarIconViewCls,
+                                fIconViewBlocked, mIsIconBlocked,
+                                fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
                     }
                 }
                 if (c.getPaddingStart() != 0 || c.getPaddingEnd() != 0
@@ -987,18 +1000,24 @@ public final class LeftIconsHook {
             final Field fSbIconLevel,
             final Method mGetSlot
     ) {
-        if (statusBar == null || !PENDING_SETUP.add(statusBar)) return;
-        final int gen = NEXT_SETUP_GEN.getAndIncrement();
-        STATUS_BAR_GEN.put(statusBar, gen);
+        if (statusBar == null) return;
+        final int gen;
+        synchronized (STATUS_BAR_GEN) {
+            if (!PENDING_SETUP.add(statusBar)) return;
+            gen = NEXT_SETUP_GEN.getAndIncrement();
+            STATUS_BAR_GEN.put(statusBar, gen);
+        }
         final WeakReference<FrameLayout> sbRef = new WeakReference<FrameLayout>(statusBar);
         final Runnable clearPending = new Runnable() {
             @Override
             public void run() {
                 FrameLayout sb = sbRef.get();
                 if (sb == null) return;
-                Integer curGen = STATUS_BAR_GEN.get(sb);
-                if (curGen != null && curGen == gen) {
-                    PENDING_SETUP.remove(sb);
+                synchronized (STATUS_BAR_GEN) {
+                    Integer curGen = STATUS_BAR_GEN.get(sb);
+                    if (curGen != null && curGen == gen) {
+                        PENDING_SETUP.remove(sb);
+                    }
                 }
             }
         };
@@ -1007,11 +1026,13 @@ public final class LeftIconsHook {
             public void run() {
                 FrameLayout sb = sbRef.get();
                 if (sb == null) return;
-                Integer curGen = STATUS_BAR_GEN.get(sb);
-                if (curGen == null || curGen != gen) {
-                    return;
+                synchronized (STATUS_BAR_GEN) {
+                    Integer curGen = STATUS_BAR_GEN.get(sb);
+                    if (curGen == null || curGen != gen) {
+                        return;
+                    }
+                    PENDING_SETUP.remove(sb);
                 }
-                PENDING_SETUP.remove(sb);
                 Object iconController = diRefs.get(0);
                 if (iconController == null || diRefs.get(2) == null) {
                     return;
@@ -1628,8 +1649,10 @@ public final class LeftIconsHook {
                         if (!(sbObj instanceof View)) return;
                         View mStatusBar = (View) sbObj;
                         // Cancel any pending deferred setup for this status bar instance.
-                        STATUS_BAR_GEN.put(mStatusBar, NEXT_SETUP_GEN.getAndIncrement());
-                        PENDING_SETUP.remove(mStatusBar);
+                        synchronized (STATUS_BAR_GEN) {
+                            STATUS_BAR_GEN.put(mStatusBar, NEXT_SETUP_GEN.getAndIncrement());
+                            PENDING_SETUP.remove(mStatusBar);
+                        }
                         final LeftIconsHolder holder = holderMap.remove(mStatusBar);
                         if (holder != null) {
                             postOutsideLayout(holder.iconContainer, new Runnable() {
@@ -1770,18 +1793,16 @@ public final class LeftIconsHook {
                             if (!(self instanceof LinearLayout) || !isLeftContainer((View) self)) return;
                             LinearLayout c = (LinearLayout) self;
                             applyUniformIconSpacing(c, fIconSpacing, "onMeasure");
+                            if (c.getParent() == null) return;
                             boolean needsDefer = c.getPaddingStart() != 0 || c.getPaddingEnd() != 0
                                     || c.getPaddingTop() != 0 || c.getPaddingBottom() != 0;
                             if (!needsDefer) {
                                 int count = c.getChildCount();
                                 for (int i = 0; i < count; i++) {
-                                    View ch = c.getChildAt(i);
-                                    if (ch instanceof ImageView && !isChildBlocked(ch, fIconViewBlocked, mIsIconBlocked)) {
-                                        Drawable d = ((ImageView) ch).getDrawable();
-                                        if (d != null && !(d instanceof OpticalTrimDrawable) && !CHECKED_NO_TRIM.containsKey(d)) {
-                                            needsDefer = true;
-                                            break;
-                                        }
+                                    if (shouldNormalizeChild(c.getChildAt(i), statusBarIconViewCls,
+                                            fIconViewBlocked, mIsIconBlocked)) {
+                                        needsDefer = true;
+                                        break;
                                     }
                                 }
                             }
