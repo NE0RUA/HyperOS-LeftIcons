@@ -96,7 +96,7 @@ public class MainActivity extends Activity {
         headerCard.setPadding(dp(16), dp(16), dp(16), dp(16));
 
         TextView titleView = new TextView(this);
-        titleView.setText("状态栏图标左移 v1.0.7（HyperOS 4 专版）");
+        titleView.setText("状态栏图标左移 v1.0.11（HyperOS 4 专版）");
         titleView.setTextColor(textPrimary);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -233,7 +233,7 @@ public class MainActivity extends Activity {
         tipsBody.setText(
                 "1. 在 LSPosed 管理器中启用本模块，作用域仅需勾选「系统界面 (com.android.systemui)」。\n"
                         + "2. 本模块使用独立包名 (io.github.hyperos.lefticons)，可与 Pengeek 共存；请先在 Pengeek 内关闭「系统图标移到左侧显示」及相关左移图标勾选。\n"
-                        + "3. 默认已开启「声音情景」「GPS」「勿扰模式」，多图标同时触发时将紧邻时钟横向并排显示。\n"
+                        + "3. 默认已开启「声音情景」「GPS」「勿扰模式」「个人热点」，多图标同时触发时将紧邻时钟横向并排显示。\n"
                         + "4. 修改任意开关后，请在 LSPosed 内重启「系统界面」即可生效。"
         );
         tipsBody.setTextColor(textSecondary);

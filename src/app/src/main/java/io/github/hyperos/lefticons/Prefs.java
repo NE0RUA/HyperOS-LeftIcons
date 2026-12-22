@@ -45,7 +45,8 @@ public final class Prefs {
             new SlotItem("bluetooth", "蓝牙", "slot: bluetooth", false),
             new SlotItem("nfc", "NFC", "slot: nfc", false),
             new SlotItem("headset", "耳机", "slot: headset", false),
-            new SlotItem("vpn", "VPN", "slot: vpn", false)
+            new SlotItem("vpn", "VPN", "slot: vpn", false),
+            new SlotItem("hotspot", "个人热点", "slot: hotspot（默认开启）", true)
     };
 
     private Prefs() {
