@@ -96,7 +96,7 @@ public class MainActivity extends Activity {
         headerCard.setPadding(dp(16), dp(16), dp(16), dp(16));
 
         TextView titleView = new TextView(this);
-        titleView.setText("状态栏图标左移 v1.0.13（HyperOS 4 专版）");
+        titleView.setText("状态栏图标左移 v1.0.14（HyperOS 4 专版）");
         titleView.setTextColor(textPrimary);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -159,6 +159,15 @@ public class MainActivity extends Activity {
                 textPrimary,
                 textSecondary,
                 checked -> saveBoolean(Prefs.KEY_ISLAND_HIDE_BIG5G, checked)
+        );
+        addSwitchRow(
+                debugCard,
+                "热点超级岛显示时隐藏热点图标",
+                "检测到个人热点超级岛显示时自动隐藏 hotspot 图标，超级岛消失后恢复（默认开启）",
+                Prefs.readHotspotHideOnIsland(localPrefs),
+                textPrimary,
+                textSecondary,
+                checked -> saveBoolean(Prefs.KEY_HOTSPOT_HIDE_ON_ISLAND, checked)
         );
         addSwitchRow(
                 debugCard,

@@ -16,6 +16,7 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.DrawableWrapper;
 import android.graphics.drawable.Icon;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.TypedValue;
@@ -42,6 +43,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -1009,6 +1011,159 @@ public final class LeftIconsHook {
 
     private static volatile RoamingLeftController activeRoamingController;
     private static volatile boolean islandHideBig5g = true;
+    private static volatile boolean hotspotHideOnIsland = true;
+
+    private static final String HOTSPOT_SLOT = "hotspot";
+    private static final int MAX_LOGGED_ISLAND_EVENTS = 64;
+    private static volatile boolean hotspotIslandShowing = false;
+    private static volatile boolean hotspotSystemVisible = false;
+    private static volatile WeakReference<Object> hotspotIconControllerRef = null;
+    private static volatile Method mSetIconVisibility = null;
+    private static volatile Method mHolderIsVisible = null;
+    private static volatile Method mHolderSetVisible = null;
+    private static volatile Field fIconControllerIconList = null;
+    private static volatile Method mIconListGetIconHolder = null;
+    private static final ThreadLocal<Boolean> SUPPRESS_HOTSPOT_RECORD = new ThreadLocal<Boolean>();
+    private static final Set<String> ACTIVE_HOTSPOT_ISLANDS = Collections.synchronizedSet(new HashSet<String>());
+    private static final Set<String> LOGGED_ISLAND_EVENTS = Collections.synchronizedSet(new HashSet<String>());
+
+    private static boolean isHotspotIslandKey(String key) {
+        if (key == null || key.isEmpty()) return false;
+        String k = key.toLowerCase(Locale.ROOT);
+        return k.contains("hotspot")
+                || k.contains("softap")
+                || k.contains("tether")
+                || k.contains("wifi_ap")
+                || k.contains("wifiap")
+                || k.contains("wlan_ap");
+    }
+
+    private static Object resolveHotspotIconController(AtomicReferenceArray<Object> diRefs) {
+        WeakReference<Object> ref = hotspotIconControllerRef;
+        Object ctrl = ref != null ? ref.get() : null;
+        if (ctrl != null) return ctrl;
+        if (diRefs != null) {
+            ctrl = diRefs.get(0);
+            if (ctrl != null) {
+                hotspotIconControllerRef = new WeakReference<Object>(ctrl);
+                return ctrl;
+            }
+        }
+        return null;
+    }
+
+    private static Boolean readHotspotHolderVisible(Object iconController) {
+        if (iconController == null) return null;
+        try {
+            Field fList = fIconControllerIconList;
+            if (fList == null) {
+                fList = ReflectHook.resolveField(iconController.getClass(), "mStatusBarIconList");
+                fIconControllerIconList = fList;
+            }
+            if (fList == null) return null;
+            Object iconList = fList.get(iconController);
+            if (iconList == null) return null;
+            Method mGet = mIconListGetIconHolder;
+            if (mGet == null) {
+                mGet = ReflectHook.resolveMethod(iconList.getClass(), "getIconHolder", int.class, String.class);
+                mIconListGetIconHolder = mGet;
+            }
+            if (mGet == null) return null;
+            Object holder = mGet.invoke(iconList, 0, HOTSPOT_SLOT);
+            if (holder == null) return null;
+            Method mVis = mHolderIsVisible;
+            if (mVis == null) {
+                mVis = ReflectHook.resolveMethod(holder.getClass(), "isVisible");
+                mHolderIsVisible = mVis;
+            }
+            if (mVis == null) return null;
+            Object res = mVis.invoke(holder);
+            return (res instanceof Boolean) ? (Boolean) res : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void applyHotspotIconVisibility(final boolean show, final AtomicReferenceArray<Object> diRefs) {
+        Runnable task = new Runnable() {
+            @Override
+            public void run() {
+                if (hotspotIslandShowing != !show) return;
+                Object ctrl = resolveHotspotIconController(diRefs);
+                if (ctrl == null) return;
+                if (!show) {
+                    // Snapshot current visibility in case hotspot turned on before our hook observed it.
+                    Boolean cur = readHotspotHolderVisible(ctrl);
+                    if (Boolean.TRUE.equals(cur)) {
+                        hotspotSystemVisible = true;
+                    }
+                } else if (!hotspotSystemVisible) {
+                    return;
+                }
+                try {
+                    Method mSetVis = mSetIconVisibility;
+                    if (mSetVis == null) {
+                        mSetVis = ReflectHook.resolveMethod(ctrl.getClass(), "setIconVisibility", String.class, boolean.class);
+                        mSetIconVisibility = mSetVis;
+                    }
+                    if (mSetVis == null) return;
+                    SUPPRESS_HOTSPOT_RECORD.set(Boolean.TRUE);
+                    try {
+                        mSetVis.invoke(ctrl, HOTSPOT_SLOT, show);
+                        ReflectHook.logI("[hotspotIsland] setIconVisibility(hotspot, " + show + ")"
+                                + " sysVis=" + hotspotSystemVisible);
+                    } finally {
+                        SUPPRESS_HOTSPOT_RECORD.remove();
+                    }
+                } catch (Throwable t) {
+                    ReflectHook.logE("[hotspotIsland] setIconVisibility failed show=" + show, t);
+                }
+            }
+        };
+        if (isMainThread()) {
+            task.run();
+        } else {
+            new Handler(Looper.getMainLooper()).post(task);
+        }
+    }
+
+    private static void handleIslandBundleChanged(Bundle bundle, AtomicReferenceArray<Object> diRefs) {
+        if (!hotspotHideOnIsland || bundle == null) return;
+        String action = bundle.getString("action_key");
+        boolean isAdd = "action_back_add_island".equals(action);
+        boolean isRemove = !isAdd && "action_back_remove_island".equals(action);
+        if (!isAdd && !isRemove) return;
+
+        String pkg = bundle.getString("extra_back_add_island_pkg");
+        String key = bundle.getString("extra_back_add_island_key");
+        int prop = 1;
+        try {
+            prop = bundle.getInt("extra_back_add_island_prop", 1);
+        } catch (Throwable ignored) {
+        }
+        boolean matched = isHotspotIslandKey(key);
+        String eventSig = (isAdd ? "A" : "R") + "|" + pkg + "|" + key + "|" + prop;
+        if (LOGGED_ISLAND_EVENTS.size() < MAX_LOGGED_ISLAND_EVENTS && LOGGED_ISLAND_EVENTS.add(eventSig)) {
+            ReflectHook.logI("[hotspotIsland] " + (isAdd ? "add" : "remove")
+                    + " pkg=" + pkg + " key=" + key + " prop=" + prop + " matched=" + matched);
+        }
+        if (!matched) return;
+
+        String token = (pkg != null ? pkg : "") + "|" + key;
+        if (isAdd) {
+            ACTIVE_HOTSPOT_ISLANDS.add(token);
+        } else {
+            ACTIVE_HOTSPOT_ISLANDS.remove(token);
+        }
+        boolean nowShowing = !ACTIVE_HOTSPOT_ISLANDS.isEmpty();
+        if (nowShowing != hotspotIslandShowing) {
+            hotspotIslandShowing = nowShowing;
+            ReflectHook.logI("[hotspotIsland] state showing=" + nowShowing
+                    + " active=" + ACTIVE_HOTSPOT_ISLANDS.size()
+                    + " sysVis=" + hotspotSystemVisible);
+            applyHotspotIconVisibility(!nowShowing, diRefs);
+        }
+    }
 
     private static volatile int idMobileGroup = -1;
     private static volatile int idMobileTypeSingle = -1;
@@ -1017,6 +1172,7 @@ public final class LeftIconsHook {
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<View, Boolean>()));
     private static final Map<View, Integer> HIDDEN_BIG5G_WIDTHS =
             Collections.synchronizedMap(new WeakHashMap<View, Integer>());
+    private static volatile boolean loggedBig5gOrderSkip = false;
 
     private static void ensureMobileResIds(View view) {
         if (idMobileGroup != -1 && idMobileTypeSingle != -1 && idMobileSignalContainer != -1) return;
@@ -1086,6 +1242,7 @@ public final class LeftIconsHook {
                     postOutsideLayout(big5g, new Runnable() {
                         @Override
                         public void run() {
+                            if (HIDDEN_BIG5G_VIEWS.contains(big5g)) return;
                             if (big5g.getParent() != null && big5g.getVisibility() != View.VISIBLE) {
                                 big5g.setVisibility(View.VISIBLE);
                                 ReflectHook.logD("[island5g] restored big5g (island hidden)");
@@ -1096,7 +1253,8 @@ public final class LeftIconsHook {
                 continue;
             }
 
-            boolean rtl = group.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+            // Match MiuiStatusIconContainer.onLayout coordinate convention (outer container direction).
+            boolean rtl = rightContainer.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
             if (hiddenByUs) {
                 Integer savedWObj = HIDDEN_BIG5G_WIDTHS.get(big5g);
                 int savedW = savedWObj != null && savedWObj > 0 ? savedWObj : dpToPx(group, 14);
@@ -1109,6 +1267,7 @@ public final class LeftIconsHook {
                     postOutsideLayout(big5g, new Runnable() {
                         @Override
                         public void run() {
+                            if (HIDDEN_BIG5G_VIEWS.contains(big5g)) return;
                             if (big5g.getParent() != null && big5g.getVisibility() != View.VISIBLE) {
                                 big5g.setVisibility(View.VISIBLE);
                                 ReflectHook.logD("[island5g] restored big5g (space cleared)");
@@ -1126,6 +1285,13 @@ public final class LeftIconsHook {
                     ? signal.getRight() > big5g.getRight()
                     : signal.getLeft() < big5g.getLeft();
             if (!signalCloserToIsland) {
+                if (!loggedBig5gOrderSkip) {
+                    loggedBig5gOrderSkip = true;
+                    ReflectHook.logI("[island5g] skipped: big5g already closer to island"
+                            + " big5g=[" + big5g.getLeft() + ".." + big5g.getRight() + "]"
+                            + " sig=[" + signal.getLeft() + ".." + signal.getRight() + "]"
+                            + " rtl=" + rtl);
+                }
                 continue;
             }
             boolean overlapsSignal = rtl
@@ -1142,6 +1308,7 @@ public final class LeftIconsHook {
                 postOutsideLayout(big5g, new Runnable() {
                     @Override
                     public void run() {
+                        if (!HIDDEN_BIG5G_VIEWS.contains(big5g)) return;
                         if (big5g.getParent() != null && big5g.getVisibility() == View.VISIBLE) {
                             big5g.setVisibility(View.GONE);
                             ReflectHook.logI("[island5g] hid big5g to keep signal visible"
@@ -2262,19 +2429,36 @@ public final class LeftIconsHook {
     }
 
     public static void install(final ClassLoader cl, final HashSet<String> leftIcons, boolean nativeMode) {
-        install(cl, leftIcons, nativeMode, true);
+        install(cl, leftIcons, nativeMode, true, true);
+    }
+
+    public static void install(final ClassLoader cl, final HashSet<String> leftIcons, boolean nativeMode, boolean hideBig5gMode) {
+        install(cl, leftIcons, nativeMode, hideBig5gMode, true);
     }
 
     @SuppressWarnings("unchecked")
-    public static void install(final ClassLoader cl, final HashSet<String> leftIcons, boolean nativeMode, boolean hideBig5gMode) {
+    public static void install(
+            final ClassLoader cl,
+            final HashSet<String> leftIcons,
+            boolean nativeMode,
+            boolean hideBig5gMode,
+            boolean hideHotspotOnIslandMode
+    ) {
         if (cl == null || leftIcons == null || leftIcons.isEmpty()) return;
         nativeCompat = nativeMode;
         islandHideBig5g = hideBig5gMode;
+        hotspotHideOnIsland = hideHotspotOnIslandMode;
+        hotspotIslandShowing = false;
+        hotspotSystemVisible = false;
+        ACTIVE_HOTSPOT_ISLANDS.clear();
+        LOGGED_ISLAND_EVENTS.clear();
         synchronized (BLOCK_LIST_LOCK) {
             keyguardSnapshotTaken = false;
             RIGHT_BLOCK_LIST_REF.set(null);
         }
-        ReflectHook.logI("[init] native compat mode = " + nativeCompat + ", islandHideBig5g = " + islandHideBig5g);
+        ReflectHook.logI("[init] native compat mode = " + nativeCompat
+                + ", islandHideBig5g = " + islandHideBig5g
+                + ", hotspotHideOnIsland = " + hotspotHideOnIsland);
 
         final ArrayList<String> leftBlockList = new ArrayList<String>();
         final ArrayList<String> keyguardRightBlockList = new ArrayList<String>();
@@ -3168,6 +3352,112 @@ public final class LeftIconsHook {
                     }
                 }
         );
+
+        // 7b. Suppress hotspot status bar icon while hotspot Super Island is showing.
+        if (hotspotHideOnIsland) {
+            Class<?> dynamicIslandCtrlCls = ReflectHook.findClassIfExists(
+                    "com.android.systemui.statusbar.notification.DynamicIslandController", cl);
+            boolean islandHooked = dynamicIslandCtrlCls != null && ReflectHook.hookMethodSilently(
+                    dynamicIslandCtrlCls,
+                    "onIslandViewChanged",
+                    Bundle.class,
+                    new MethodHook() {
+                        @Override
+                        protected void before(HookParam param) {
+                            Object[] args = param.getArgs();
+                            if (args == null || args.length == 0 || !(args[0] instanceof Bundle)) return;
+                            handleIslandBundleChanged((Bundle) args[0], diRefs);
+                        }
+                    }
+            );
+            Class<?> holderCls = ReflectHook.findClassIfExists(
+                    "com.android.systemui.statusbar.phone.StatusBarIconHolder", cl);
+            boolean visHooked = false;
+            boolean setIconHooked = false;
+            for (String implName : new String[]{
+                    "com.android.systemui.statusbar.phone.ui.StatusBarIconControllerImpl",
+                    "com.android.systemui.statusbar.phone.StatusBarIconControllerImpl"}) {
+                Class<?> implCls = ReflectHook.findClassIfExists(implName, cl);
+                if (implCls == null) continue;
+                visHooked = ReflectHook.hookMethodSilently(
+                        implCls,
+                        "setIconVisibility",
+                        String.class,
+                        boolean.class,
+                        new MethodHook() {
+                            @Override
+                            protected void before(HookParam param) {
+                                Object self = param.getThisObject();
+                                if (self != null) {
+                                    hotspotIconControllerRef = new WeakReference<Object>(self);
+                                }
+                                Object[] args = param.getArgs();
+                                if (args == null || args.length < 2 || !HOTSPOT_SLOT.equals(args[0])) return;
+                                if (!(args[1] instanceof Boolean)) return;
+                                boolean vis = (Boolean) args[1];
+                                if (!Boolean.TRUE.equals(SUPPRESS_HOTSPOT_RECORD.get())) {
+                                    hotspotSystemVisible = vis;
+                                }
+                                if (hotspotHideOnIsland && hotspotIslandShowing && vis) {
+                                    args[1] = Boolean.FALSE;
+                                    ReflectHook.logD("[hotspotIsland] suppressed setIconVisibility(hotspot, true)");
+                                }
+                            }
+                        }
+                );
+                if (holderCls != null) {
+                    setIconHooked = ReflectHook.hookMethodSilently(
+                            implCls,
+                            "setIcon",
+                            String.class,
+                            holderCls,
+                            new MethodHook() {
+                                @Override
+                                protected void before(HookParam param) {
+                                    Object self = param.getThisObject();
+                                    if (self != null) {
+                                        hotspotIconControllerRef = new WeakReference<Object>(self);
+                                    }
+                                    Object[] args = param.getArgs();
+                                    if (args == null || args.length < 2 || !HOTSPOT_SLOT.equals(args[0]) || args[1] == null) {
+                                        return;
+                                    }
+                                    Object holder = args[1];
+                                    try {
+                                        Method mIsVis = mHolderIsVisible;
+                                        if (mIsVis == null) {
+                                            mIsVis = ReflectHook.resolveMethod(holder.getClass(), "isVisible");
+                                            mHolderIsVisible = mIsVis;
+                                        }
+                                        if (mIsVis == null) return;
+                                        Object res = mIsVis.invoke(holder);
+                                        if (!(res instanceof Boolean)) return;
+                                        boolean vis = (Boolean) res;
+                                        if (!Boolean.TRUE.equals(SUPPRESS_HOTSPOT_RECORD.get())) {
+                                            hotspotSystemVisible = vis;
+                                        }
+                                        if (hotspotHideOnIsland && hotspotIslandShowing && vis) {
+                                            Method mSetVis = mHolderSetVisible;
+                                            if (mSetVis == null) {
+                                                mSetVis = ReflectHook.resolveMethod(holder.getClass(), "setVisible", boolean.class);
+                                                mHolderSetVisible = mSetVis;
+                                            }
+                                            if (mSetVis != null) {
+                                                mSetVis.invoke(holder, false);
+                                                ReflectHook.logD("[hotspotIsland] suppressed setIcon(hotspot) holder visibility");
+                                            }
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                    );
+                }
+                break;
+            }
+            ReflectHook.logI("[hotspotIsland] hooks installed islandHooked=" + islandHooked
+                    + " visHooked=" + visHooked + " setIconHooked=" + setIconHooked);
+        }
 
         ReflectHook.logI("[register] hooks installed for slots=" + leftIcons
                 + " slotFactoryHooked=" + slotFactoryHooked + " lambdaHooked=" + lambdaHooked);

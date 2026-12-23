@@ -1,0 +1,25 @@
+HyperOS 状态栏图标左移 v1.0.14（versionCode 15）更新说明
+=====================================================
+
+一、代码复核优化（基于 v1.0.13）
+
+1. 右侧超级岛优先隐藏大 5G 逻辑微调（applyRightMobileIslandOrder）
+- 布局方向判定从 group.getLayoutDirection() 改为 rightContainer.getLayoutDirection()，与 MiuiStatusIconContainer.onLayout 坐标方向约定保持一致。
+- 在 postOutsideLayout 延迟隐藏 / 恢复大 5G 的 Runnable 内增加 HIDDEN_BIG5G_VIEWS.contains(big5g) 二次校验，防止超级岛快速显隐切换时出现过期任务误触发或 1 帧闪烁。
+- 新增一次性诊断日志 `[island5g] skipped: big5g already closer to island big5g=[L..R] sig=[L..R] rtl=...`，当实际布局中大 5G 本身更靠近超级岛时仅打印一次坐标信息，便于真机排查确认。
+
+二、新增功能
+
+2. 热点超级岛显示时自动隐藏热点图标（默认开启，可切换）
+- 新增设置项「热点超级岛显示时隐藏热点图标」（KEY_HOTSPOT_HIDE_ON_ISLAND = "hotspot_hide_on_island"，默认开启）。
+- Hook `DynamicIslandController.onIslandViewChanged(Bundle)` 监听 `action_back_add_island` / `action_back_remove_island`，按 `extra_back_add_island_key` 匹配热点相关超级岛（hotspot / softap / tether / wifi_ap / wifiap / wlan_ap），并用去重集合维护活跃态。
+- Hook `StatusBarIconControllerImpl.setIconVisibility(String, boolean)` 与 `setIcon(String, StatusBarIconHolder)`，在热点超级岛显示期间抑制 `hotspot` 图标显示（同时记录系统真实可见态），超级岛消失后仅在热点仍处于系统可见态时恢复显示，避免关闭热点后误恢复。
+- 对首次出现的 `(action, pkg, key, prop)` 记录一次 `[hotspotIsland]` 日志，便于真机核对 HyperOS 4 热点超级岛实际 key。
+
+三、安装与验证说明
+- 使用与 v1.0.10 ~ v1.0.13 完全相同的发布签名证书（SHA-256: 9bb73f0d60803f21253de0cff1398f16b88f59ab8a18c74ba17d89e1a5705d90），从 v1.0.10 ~ v1.0.13 可直接覆盖安装；从 v1.0.9 及更早版本升级需先卸载旧版。
+- 覆盖安装后建议重启手机或在 LSPosed 中重启 com.android.systemui 使配置生效。
+- 真机验证项：
+  * 漫游环境下确认 `[roam]` 日志，右侧 R 标隐藏且左侧 R 标正常显示。
+  * 右侧超级岛拉长触及信号条时确认 `[island5g]` 日志：大 5G 先隐藏、信号格保留，收回后自动恢复；若打印 `[island5g] skipped:` 可反馈该行日志以核对实机布局边界。
+  * 开启个人热点并显示热点超级岛时确认 `[hotspotIsland]` 日志，热点图标隐藏且收起/消失后恢复；若未匹配请反馈 `[hotspotIsland] add pkg=... key=...` 日志行。

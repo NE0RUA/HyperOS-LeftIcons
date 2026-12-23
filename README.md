@@ -2,7 +2,7 @@
 
 面向小米 HyperOS 4（Android 17）的 LSPosed 模块（基于 `libxposed` API 101），将系统状态栏右侧的系统图标（如静音/震动、定位、勿扰等）移动到状态栏左侧紧邻时钟横向并排显示，完整保留原生 Folme 动画与超级岛自动避让。
 
-- **当前版本**：`v1.0.13`（`versionCode 14`）
+- **当前版本**：`v1.0.14`（`versionCode 15`）
 - **模块包名**：`io.github.hyperos.lefticons`（独立包名，可与 Pengeek 等模块共存）
 - **唯一作用域**：`com.android.systemui`（系统界面）
 - **实测环境**：小米 15 · HyperOS 4.0.4.0 · Android 17 · SukiSU 40994-5 · LSPosed 2.2.2
@@ -48,8 +48,8 @@
 
 ## 安装与使用
 
-1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.13.apk` 并安装。
-   - **注意**：`v1.0.10` 起更换了发布签名证书，从 `v1.0.9` 及更早版本升级需先卸载旧版；`v1.0.10` ~ `v1.0.12` 可直接覆盖安装 `v1.0.13`。
+1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.14.apk` 并安装。
+   - **注意**：`v1.0.10` 起更换了发布签名证书，从 `v1.0.9` 及更早版本升级需先卸载旧版；`v1.0.10` ~ `v1.0.13` 可直接覆盖安装 `v1.0.14`。
 2. 在 **LSPosed 管理器**中启用本模块，作用域**仅勾选 `系统界面 (com.android.systemui)`**。
 3. 如设备同时安装有 **Pengeek**，请先在 Pengeek 中关闭「系统图标移到左侧显示」及相关左移图标选项，避免冲突。
 4. 打开「状态栏图标左移」App 勾选需要左移的图标后，在 LSPosed 中重启 `com.android.systemui` 即可生效。
