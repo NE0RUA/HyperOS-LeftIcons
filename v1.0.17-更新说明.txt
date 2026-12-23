@@ -1,0 +1,32 @@
+HyperOS 状态栏图标左移 v1.0.17（versionCode 18）更新说明
+=====================================================
+
+一、新增功能
+
+1. 左侧间距滑块控件（时钟到首个图标 + 图标间距，支持实时预览）
+- 在设置页新增「左侧间距」卡片，提供两个 0.5 dp 步进滑块与「恢复默认」按钮：
+  * 时钟到首个图标（clock_icon_gap_x10）：-6.0 ~ +12.0 dp，默认 0.0 dp（保持系统原生间距），负值更贴近时钟、正值更远离。
+  * 图标间距（left_icon_gap_x10）：0.0 ~ 12.0 dp，默认 4.0 dp，同步控制左移图标之间及与漫游 R 标之间的间距。
+- 不修改右侧状态栏图标间距或图标与电池间距，避免与同类模块冲突。
+- 时钟到首个图标通过物理 leftMargin / rightMargin（按系统 isSystemLayoutRtl 方向计算并分配全新 LayoutParams，避开 leftIconsContainer 自身反转 RTL 导致 marginStart 错落到右侧的问题）调节；漫游 R 标在非负间距下采用物理 padding（与 v1.0.14 已验证机制一致，直接反映到 measuredWidth）并在仅显示 R 且为负时钟间距时使用物理负 margin；容器内各左移图标的 onMeasure / onLayout Hook 使用 PRIORITY_LOWEST 优先级，确保在同类右侧间距模块之后执行，防止 iconSpacing 被覆盖。
+- 通过 RemotePreferences 变更监听 + 内存态兜底读取（syncGapsFromRemotePrefs）实时下发，经 MAIN_HANDLER + postOutsideLayout 安全标记 batteryChanged=true 并触发 forceLayout() / requestLayout() / invalidate()，同时输出 [spacing] 日志便于核对。
+
+二、视觉与细节优化
+
+2. 重绘 iOS 风格漫游 R 标（RoamingGlyphDrawable）并支持超级岛自动避让
+- 参考 iOS / SF Symbols（r.square.fill）风格，将漫游标重绘为 12.5 × 12.5 dp 圆角实心徽章（四角圆角 5.6/23），内部使用 Path.Op.DIFFERENCE 镂空粗体几何「R」（非 CLEAR 擦除，无黑底问题，兼容硬件加速与 DarkIconDispatcher 深浅色着色）。
+- 保留两侧 1 px 护边以对齐其余左侧图标，尺寸与 4G、定位及静音图标更协调。
+- 新增漫游 R 标超级岛自动避让：在 IslandMonitor.updateContainerSize（含左侧仅显示 R 标、leftIconsContainer 宽度为 0 的场景）及 leftIconsContainer 尺寸变更时，实时计算 R 标边缘与超级岛边界（含 status_bar_island_padding 与 translationX），重叠时经 postOutsideLayout 安全隐藏 R 标（View.GONE），超级岛收缩离开后带 2 dp 迟滞自动恢复，防止动画边界闪烁。
+
+3. 同步补齐与日志保护
+- 修复 MainActivity.syncLocalToRemote() 此前遗漏 hotspot_hide_on_island 的问题，并同步写入 clock_icon_gap_x10 与 left_icon_gap_x10；为 saveInt 增加异常捕获日志。
+- 修正 applyUniformIconSpacing() 内 maxSane 上限判定，避免调大左侧间距时误打异常日志。
+
+三、安装与验证说明
+- 版本号：v1.0.17（versionCode 18）。
+- 签名证书 SHA-256：0D:E4:DB:B6:69:B7:75:57:B8:DA:BC:44:8A:02:13:E8:4E:22:59:48:0E:3D:20:AF:A5:C3:F1:61:77:F1:C3:D4（与 v1.0.12 发布签名一致；若设备上已安装其他签名的版本，请先卸载旧版再安装）。
+- 覆盖安装后建议重启手机，或在 LSPosed 中重启「系统界面 (com.android.systemui)」使新版本加载生效。
+- 真机验证项：
+  * 分别拖动「时钟到首个图标」与「图标间距」滑块，验证时钟 ↔ 图标、多图标之间（如静音 ↔ 定位）以及图标 ↔ R 标间距是否均实时生效。
+  * 触发超级岛（展开/收缩）时验证漫游 R 标（无论单独显示还是与静音/定位并排）是否自动避让隐藏并在超级岛消失后恢复。
+  * 验证仅显示漫游 R 标（无静音/GPS）时「时钟到首个图标」是否准确作用于时钟 ↔ R。

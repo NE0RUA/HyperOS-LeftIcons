@@ -2,7 +2,7 @@
 
 面向小米 HyperOS 4（Android 17）的 LSPosed 模块（基于 `libxposed` API 101），将系统状态栏右侧的系统图标（如静音/震动、定位、勿扰等）移动到状态栏左侧紧邻时钟横向并排显示，完整保留原生 Folme 动画与超级岛自动避让。
 
-- **当前版本**：`v1.0.14`（`versionCode 15`）
+- **当前版本**：`v1.0.17`（`versionCode 18`）
 - **模块包名**：`io.github.hyperos.lefticons`（独立包名，可与 Pengeek 等模块共存）
 - **唯一作用域**：`com.android.systemui`（系统界面）
 - **实测环境**：小米 15 · HyperOS 4.0.4.0 · Android 17 · SukiSU 40994-5 · LSPosed 2.2.2
@@ -41,6 +41,7 @@
 ### 其他设置项
 
 - **启用左侧系统图标**（`enabled`，默认开启）：总开关，关闭后全部图标恢复系统右侧显示。
+- **左侧间距**（`clock_icon_gap_x10` / `left_icon_gap_x10`）：提供两个 `0.5 dp` 步进滑块与「恢复默认」按钮，分别调整「时钟到首个图标」（`-6.0 ~ +12.0 dp`，默认 `0.0 dp` 系统原生，负值更贴近时钟）与「图标间距」（`0.0 ~ 12.0 dp`，默认 `4.0 dp`，同步作用于左移图标及漫游 `R` 标）；支持 `RemotePreferences` 实时预览。
 - **禁用实验性几何 Hook**（`native_compat_v2`，默认关闭）：诊断开关，仅关闭超级岛宽度镜像与位移修正（动画接线始终保留）。
 - **输出调试日志**（`debug_log_v2`，默认关闭）：开启后向 LSPosed 模块日志输出诊断信息，排查问题时使用。
 
@@ -48,8 +49,8 @@
 
 ## 安装与使用
 
-1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.14.apk` 并安装。
-   - **注意**：`v1.0.10` 起更换了发布签名证书，从 `v1.0.9` 及更早版本升级需先卸载旧版；`v1.0.10` ~ `v1.0.13` 可直接覆盖安装 `v1.0.14`。
+1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.17.apk` 并安装。
+   - **注意**：`v1.0.17` 使用本仓库发布签名证书（`SHA-256: 0D:E4:DB:B6:...`）；若此前安装的是不同签名证书的版本（如旧版 `v1.0.9` 或其他本地自签包），覆盖安装提示签名不一致时请先卸载旧版再安装。
 2. 在 **LSPosed 管理器**中启用本模块，作用域**仅勾选 `系统界面 (com.android.systemui)`**。
 3. 如设备同时安装有 **Pengeek**，请先在 Pengeek 中关闭「系统图标移到左侧显示」及相关左移图标选项，避免冲突。
 4. 打开「状态栏图标左移」App 勾选需要左移的图标后，在 LSPosed 中重启 `com.android.systemui` 即可生效。
@@ -111,7 +112,13 @@ cd src
 
 ---
 
-## 最近更新（v1.0.13）
+## 最近更新（v1.0.17）
+
+- **新增「时钟到首个图标」与「图标间距」滑块**：支持调整左侧时钟到第一个图标的距离（`-6.0 ~ +12.0 dp`，默认 `0.0 dp` 系统原生）与左侧图标/漫游 `R` 标之间的间距（`0.0 ~ 12.0 dp`，默认 `4.0 dp`）；时钟间距通过物理 `leftMargin`/`rightMargin`（全新 `LayoutParams`）生效，漫游 `R` 标非负间距采用物理 `padding`，容器 `onMeasure`/`onLayout` Hook 使用 `PRIORITY_LOWEST` 避免被同类右侧间距模块覆盖，配合 `RemotePreferences` 实时同步。
+- **重绘 iOS 风格漫游 `R` 标并支持超级岛自动避让**：参考 SF Symbols `r.square.fill` 重绘 `12.5 × 12.5 dp` 圆角实心徽章 + `Path.Op.DIFFERENCE` 镂空粗体 `R`；在 `IslandMonitor.updateContainerSize`（含仅显示 `R` 标时）及容器尺寸变化时自动避让超级岛并带 `2 dp` 迟滞恢复。
+- **同步与日志加固**：补齐 `syncLocalToRemote` 中的 `hotspot_hide_on_island`、`clock_icon_gap_x10` 与 `left_icon_gap_x10` 同步，新增 `[spacing]` / `[roam]` E 级诊断日志。
+
+### v1.0.13
 
 - **修复漫游（`R`）左移不生效**（基于 `System UI_17.03.260226.r.apk` 字节码核对）：`MobileIconsViewModel.createViewModel(int)` 返回的 `Triple.getThird()` 为 `MiuiMobileIconVMImpl`，现先经 `getCellProvider()` 解包 `MiuiCellularIconVM` 并直接读取其原始 `mobileRoamVisible` / `smallRoamVisible` 字段，避免自屏蔽为 `false`；同时为 `collectFlow` 增加 `JavaAdapterKt.collectFlow` 兜底与 `logI` 诊断日志。
 - **右侧超级岛优先隐藏大 5G**：新增「超级岛优先隐藏大 5G」开关（`island_hide_big5g`，默认开启）。在右侧 `MiuiStatusIconContainer.onLayout` 中检测 `ModernStatusBarMobileViewInjector.islandInWidth`，当超级岛触及信号条（`mobile_signal_container`）且大 5G（`mobile_type_single`）位于远离岛的一侧时，延迟隐藏大 5G 以腾出宽度保留信号指示器，并在岛收起后按滞回间距自动恢复。

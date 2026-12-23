@@ -14,12 +14,13 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 public class LeftIconsModule extends XposedModule {
 
     private String processName = "";
+    private SharedPreferences.OnSharedPreferenceChangeListener spacingListener;
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         ReflectHook.moduleInst = this;
         processName = param.getProcessName();
-        ReflectHook.logI("[init] module v1.0.14 loaded in process: " + processName);
+        ReflectHook.logI("[init] module v1.0.17 loaded in process: " + processName);
     }
 
     @Override
@@ -49,16 +50,46 @@ public class LeftIconsModule extends XposedModule {
             return;
         }
 
+        final int leftGapX10 = Prefs.readLeftIconGapX10(prefs);
+        final int clockGapX10 = Prefs.readClockIconGapX10(prefs);
+        LeftIconsHook.setRemotePrefs(prefs);
+        ReflectHook.logI("[spacing] init leftIconGapX10=" + leftGapX10
+                + " clockIconGapX10=" + clockGapX10
+                + " prefs=" + (prefs != null));
         try {
             LeftIconsHook.install(
                     param.getClassLoader(),
                     leftSlots,
                     Prefs.readNative(prefs),
                     Prefs.readIslandHideBig5g(prefs),
-                    Prefs.readHotspotHideOnIsland(prefs)
+                    Prefs.readHotspotHideOnIsland(prefs),
+                    leftGapX10,
+                    clockGapX10
             );
         } catch (Throwable t) {
             ReflectHook.logE("[init] LeftIconsHook.install failed", t);
+            return;
+        }
+
+        if (prefs != null) {
+            final SharedPreferences remotePrefs = prefs;
+            spacingListener = (sp, key) -> {
+                if (key == null
+                        || Prefs.KEY_LEFT_ICON_GAP_X10.equals(key)
+                        || Prefs.KEY_CLOCK_ICON_GAP_X10.equals(key)) {
+                    int iconVal = Prefs.readLeftIconGapX10(remotePrefs);
+                    int clockVal = Prefs.readClockIconGapX10(remotePrefs);
+                    ReflectHook.logI("[spacing] pref changed key=" + key
+                            + " icon=" + iconVal + " clock=" + clockVal);
+                    LeftIconsHook.updateLeftSpacing(iconVal, clockVal);
+                }
+            };
+            try {
+                prefs.registerOnSharedPreferenceChangeListener(spacingListener);
+                ReflectHook.logI("[spacing] listener registered");
+            } catch (Throwable t) {
+                ReflectHook.logE("[spacing] register listener failed", t);
+            }
         }
     }
 }

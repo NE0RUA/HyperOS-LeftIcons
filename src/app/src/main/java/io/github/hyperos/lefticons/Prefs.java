@@ -18,9 +18,20 @@ public final class Prefs {
     public static final String KEY_NATIVE = "native_compat_v2";
     public static final String KEY_ISLAND_HIDE_BIG5G = "island_hide_big5g";
     public static final String KEY_HOTSPOT_HIDE_ON_ISLAND = "hotspot_hide_on_island";
+    public static final String KEY_LEFT_ICON_GAP_X10 = "left_icon_gap_x10";
+    public static final String KEY_CLOCK_ICON_GAP_X10 = "clock_icon_gap_x10";
     public static final String KEY_PREFIX_SLOT = "slot_";
     /** Virtual slot (not in config_statusBarIcons): splits roaming R indicator out of mobile signal. */
     public static final String SLOT_ROAMING = "roaming";
+
+    /** Spacing values are stored in tenths of dp (e.g. 40 = 4.0 dp, step 5 = 0.5 dp). */
+    public static final int GAP_STEP_X10 = 5;
+    public static final int MIN_LEFT_ICON_GAP_X10 = 0;
+    public static final int MAX_LEFT_ICON_GAP_X10 = 120;
+    public static final int DEFAULT_LEFT_ICON_GAP_X10 = 40;
+    public static final int MIN_CLOCK_ICON_GAP_X10 = -60;
+    public static final int MAX_CLOCK_ICON_GAP_X10 = 120;
+    public static final int DEFAULT_CLOCK_ICON_GAP_X10 = 0;
 
     public static final class SlotItem {
         public final String slot;
@@ -57,6 +68,12 @@ public final class Prefs {
     private Prefs() {
     }
 
+    public static int clampGapX10(int value, int min, int max) {
+        if (value < min) return min;
+        if (value > max) return max;
+        return value;
+    }
+
     public static boolean readEnabled(SharedPreferences prefs) {
         if (prefs == null) return true;
         return prefs.getBoolean(KEY_ENABLED, true);
@@ -85,6 +102,16 @@ public final class Prefs {
         return prefs.getBoolean(KEY_HOTSPOT_HIDE_ON_ISLAND, true);
     }
 
+    public static int readLeftIconGapX10(SharedPreferences prefs) {
+        int val = prefs == null ? DEFAULT_LEFT_ICON_GAP_X10 : prefs.getInt(KEY_LEFT_ICON_GAP_X10, DEFAULT_LEFT_ICON_GAP_X10);
+        return clampGapX10(val, MIN_LEFT_ICON_GAP_X10, MAX_LEFT_ICON_GAP_X10);
+    }
+
+    public static int readClockIconGapX10(SharedPreferences prefs) {
+        int val = prefs == null ? DEFAULT_CLOCK_ICON_GAP_X10 : prefs.getInt(KEY_CLOCK_ICON_GAP_X10, DEFAULT_CLOCK_ICON_GAP_X10);
+        return clampGapX10(val, MIN_CLOCK_ICON_GAP_X10, MAX_CLOCK_ICON_GAP_X10);
+    }
+
     public static HashSet<String> readLeftSlots(SharedPreferences prefs) {
         HashSet<String> result = new HashSet<String>();
         for (SlotItem item : SLOTS) {
@@ -106,6 +133,8 @@ public final class Prefs {
         editor.putBoolean(KEY_NATIVE, false);
         editor.putBoolean(KEY_ISLAND_HIDE_BIG5G, true);
         editor.putBoolean(KEY_HOTSPOT_HIDE_ON_ISLAND, true);
+        editor.putInt(KEY_LEFT_ICON_GAP_X10, DEFAULT_LEFT_ICON_GAP_X10);
+        editor.putInt(KEY_CLOCK_ICON_GAP_X10, DEFAULT_CLOCK_ICON_GAP_X10);
         for (SlotItem item : SLOTS) {
             editor.putBoolean(item.prefKey(), item.defaultEnabled);
         }

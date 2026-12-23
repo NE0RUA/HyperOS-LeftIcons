@@ -15,11 +15,13 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
@@ -96,7 +98,7 @@ public class MainActivity extends Activity {
         headerCard.setPadding(dp(16), dp(16), dp(16), dp(16));
 
         TextView titleView = new TextView(this);
-        titleView.setText("状态栏图标左移 v1.0.14（HyperOS 4 专版）");
+        titleView.setText("状态栏图标左移 v1.0.17（HyperOS 4 专版）");
         titleView.setTextColor(textPrimary);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -189,6 +191,78 @@ public class MainActivity extends Activity {
         );
         root.addView(debugCard);
 
+        // Spacing adjustment card
+        View spGap = new View(this);
+        root.addView(spGap, new LinearLayout.LayoutParams(1, dp(12)));
+
+        LinearLayout spacingCard = new LinearLayout(this);
+        spacingCard.setOrientation(LinearLayout.VERTICAL);
+        spacingCard.setBackground(cardBg(cardColor, strokeColor));
+        spacingCard.setPadding(dp(16), dp(12), dp(16), dp(8));
+
+        final int accentColor = dark ? Color.parseColor("#60A5FA") : Color.parseColor("#2563EB");
+        LinearLayout spacingHeader = new LinearLayout(this);
+        spacingHeader.setOrientation(LinearLayout.HORIZONTAL);
+        spacingHeader.setGravity(Gravity.CENTER_VERTICAL);
+        spacingHeader.setPadding(0, 0, 0, dp(4));
+
+        TextView spacingTitle = new TextView(this);
+        spacingTitle.setText("左侧间距");
+        spacingTitle.setTextColor(textSecondary);
+        spacingTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        spacingTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        spacingHeader.addView(spacingTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView resetSpacing = new TextView(this);
+        resetSpacing.setText("恢复默认");
+        resetSpacing.setTextColor(accentColor);
+        resetSpacing.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        resetSpacing.setPadding(dp(8), dp(2), dp(0), dp(2));
+        spacingHeader.addView(resetSpacing);
+        spacingCard.addView(spacingHeader);
+
+        final SeekBar clockGapSeek = addSliderRow(
+                spacingCard,
+                "时钟到首个图标",
+                "调整时钟与第一个左移图标之间的距离（负值更贴近时钟，默认 0.0 dp = 系统原生）",
+                Prefs.MIN_CLOCK_ICON_GAP_X10,
+                Prefs.MAX_CLOCK_ICON_GAP_X10,
+                Prefs.readClockIconGapX10(localPrefs),
+                Prefs.DEFAULT_CLOCK_ICON_GAP_X10,
+                true,
+                textPrimary,
+                textSecondary,
+                accentColor,
+                val -> saveInt(Prefs.KEY_CLOCK_ICON_GAP_X10, val)
+        );
+
+        View gapDiv = new View(this);
+        gapDiv.setBackgroundColor(dividerColor);
+        spacingCard.addView(gapDiv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1));
+
+        final SeekBar leftGapSeek = addSliderRow(
+                spacingCard,
+                "图标间距",
+                "控制左侧左移图标及漫游 R 标之间的光学间距（默认 4.0 dp）",
+                Prefs.MIN_LEFT_ICON_GAP_X10,
+                Prefs.MAX_LEFT_ICON_GAP_X10,
+                Prefs.readLeftIconGapX10(localPrefs),
+                Prefs.DEFAULT_LEFT_ICON_GAP_X10,
+                false,
+                textPrimary,
+                textSecondary,
+                accentColor,
+                val -> saveInt(Prefs.KEY_LEFT_ICON_GAP_X10, val)
+        );
+
+        resetSpacing.setOnClickListener(v -> {
+            clockGapSeek.setProgress((Prefs.DEFAULT_CLOCK_ICON_GAP_X10 - Prefs.MIN_CLOCK_ICON_GAP_X10) / Prefs.GAP_STEP_X10);
+            leftGapSeek.setProgress((Prefs.DEFAULT_LEFT_ICON_GAP_X10 - Prefs.MIN_LEFT_ICON_GAP_X10) / Prefs.GAP_STEP_X10);
+            saveInt(Prefs.KEY_CLOCK_ICON_GAP_X10, Prefs.DEFAULT_CLOCK_ICON_GAP_X10);
+            saveInt(Prefs.KEY_LEFT_ICON_GAP_X10, Prefs.DEFAULT_LEFT_ICON_GAP_X10);
+        });
+        root.addView(spacingCard);
+
         // Slots selection card
         View sp2 = new View(this);
         root.addView(sp2, new LinearLayout.LayoutParams(1, dp(12)));
@@ -252,7 +326,7 @@ public class MainActivity extends Activity {
                 "1. 在 LSPosed 管理器中启用本模块，作用域仅需勾选「系统界面 (com.android.systemui)」。\n"
                         + "2. 本模块使用独立包名 (io.github.hyperos.lefticons)，可与 Pengeek 共存；请先在 Pengeek 内关闭「系统图标移到左侧显示」及相关左移图标勾选。\n"
                         + "3. 默认已开启「声音情景」「GPS」「勿扰模式」「个人热点」「漫游（R）」，多图标同时触发时将紧邻时钟横向并排显示。\n"
-                        + "4. 修改任意开关后，请在 LSPosed 内重启「系统界面」即可生效。"
+                        + "4. 拖动左侧间距滑块会尝试通过 RemotePreferences 实时生效（需开启总开关）；修改开关或未实时刷新时，请在 LSPosed 内重启「系统界面」。"
         );
         tipsBody.setTextColor(textSecondary);
         tipsBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -284,6 +358,94 @@ public class MainActivity extends Activity {
 
     private interface OnToggle {
         void onChanged(boolean checked);
+    }
+
+    private interface OnIntChanged {
+        void onChanged(int value);
+    }
+
+    private String formatGapValue(int valueX10, int defaultX10, boolean signed) {
+        String num = String.format(Locale.US, signed && valueX10 > 0 ? "+%.1f dp" : "%.1f dp", valueX10 / 10f);
+        return valueX10 == defaultX10 ? num + "（默认）" : num;
+    }
+
+    private SeekBar addSliderRow(
+            LinearLayout parent,
+            String title,
+            String summary,
+            final int minX10,
+            int maxX10,
+            int currentX10,
+            final int defaultX10,
+            final boolean signed,
+            int textPrimary,
+            int textSecondary,
+            int accentColor,
+            final OnIntChanged onChanged
+    ) {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(0, dp(10), 0, dp(8));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(title);
+        tvTitle.setTextColor(textPrimary);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        topRow.addView(tvTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView tvValue = new TextView(this);
+        tvValue.setText(formatGapValue(currentX10, defaultX10, signed));
+        tvValue.setTextColor(accentColor);
+        tvValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvValue.setTypeface(Typeface.MONOSPACE);
+        topRow.addView(tvValue);
+        container.addView(topRow);
+
+        TextView tvSummary = new TextView(this);
+        tvSummary.setText(summary);
+        tvSummary.setTextColor(textSecondary);
+        tvSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvSummary.setPadding(0, dp(2), 0, dp(6));
+        container.addView(tvSummary);
+
+        final SeekBar seekBar = new SeekBar(this);
+        int steps = Math.max(1, (maxX10 - minX10) / Prefs.GAP_STEP_X10);
+        int clamped = Prefs.clampGapX10(currentX10, minX10, maxX10);
+        seekBar.setMax(steps);
+        seekBar.setProgress((clamped - minX10) / Prefs.GAP_STEP_X10);
+        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private int lastSaved = clamped;
+
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                int val = minX10 + progress * Prefs.GAP_STEP_X10;
+                tvValue.setText(formatGapValue(val, defaultX10, signed));
+                if (fromUser && val != lastSaved) {
+                    lastSaved = val;
+                    onChanged.onChanged(val);
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar bar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar bar) {
+                int val = minX10 + bar.getProgress() * Prefs.GAP_STEP_X10;
+                lastSaved = val;
+                onChanged.onChanged(val);
+            }
+        });
+        container.addView(seekBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        parent.addView(container);
+        return seekBar;
     }
 
     private Switch addSwitchRow(
@@ -343,6 +505,18 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void saveInt(String key, int value) {
+        localPrefs.edit().putInt(key, value).apply();
+        SharedPreferences rp = remotePrefs;
+        if (rp != null) {
+            try {
+                rp.edit().putInt(key, value).apply();
+            } catch (Throwable t) {
+                android.util.Log.e("HyperOSLeftIcons", "saveInt failed key=" + key, t);
+            }
+        }
+    }
+
     private void syncLocalToRemote(SharedPreferences rp) {
         if (rp == null) return;
         SharedPreferences.Editor ed = rp.edit();
@@ -350,6 +524,9 @@ public class MainActivity extends Activity {
         ed.putBoolean(Prefs.KEY_DEBUG, Prefs.readDebug(localPrefs));
         ed.putBoolean(Prefs.KEY_NATIVE, Prefs.readNative(localPrefs));
         ed.putBoolean(Prefs.KEY_ISLAND_HIDE_BIG5G, Prefs.readIslandHideBig5g(localPrefs));
+        ed.putBoolean(Prefs.KEY_HOTSPOT_HIDE_ON_ISLAND, Prefs.readHotspotHideOnIsland(localPrefs));
+        ed.putInt(Prefs.KEY_LEFT_ICON_GAP_X10, Prefs.readLeftIconGapX10(localPrefs));
+        ed.putInt(Prefs.KEY_CLOCK_ICON_GAP_X10, Prefs.readClockIconGapX10(localPrefs));
         for (Prefs.SlotItem item : Prefs.SLOTS) {
             ed.putBoolean(item.prefKey(), localPrefs.getBoolean(item.prefKey(), item.defaultEnabled));
         }

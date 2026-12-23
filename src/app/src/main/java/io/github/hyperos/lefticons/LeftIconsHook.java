@@ -1,5 +1,6 @@
 package io.github.hyperos.lefticons;
 
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
@@ -55,6 +56,7 @@ import java.util.function.Consumer;
 
 import io.github.hyperos.lefticons.ReflectHook.HookParam;
 import io.github.hyperos.lefticons.ReflectHook.MethodHook;
+import io.github.libxposed.api.XposedInterface;
 
 /**
  * HyperOS 4 (SystemUI Compose / Dagger) left-side status bar icons hook.
@@ -79,8 +81,9 @@ public final class LeftIconsHook {
     private static final String LEFT_ICONS_TAG = "leftIconsContainer";
     private static final String LEFT_ROAMING_TAG = "leftRoamingIcon";
 
-    /** Target visual edge-to-edge gap (~4.0 dp -> 13 px nominal / ~15 px visual, matching Clock ↔ Mute Bell and Signal ↔ 4G). */
-    private static final float TARGET_VISUAL_GAP_DP = 4.0f;
+    /** Configurable left icon & clock-to-first-icon spacing stored in tenths of dp. */
+    private static volatile int leftIconGapX10 = Prefs.DEFAULT_LEFT_ICON_GAP_X10;
+    private static volatile int clockIconGapX10 = Prefs.DEFAULT_CLOCK_ICON_GAP_X10;
     /** Horizontal anti-aliasing guard retained on each side when optically trimming a Drawable. */
     private static final int TRIM_GUARD_PX = 1;
     /** Alpha threshold (0..255) for detecting visible glyph pixels inside an icon drawable. */
@@ -95,10 +98,21 @@ public final class LeftIconsHook {
     private static final Set<String> LOGGED_TRIM_KEYS = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private static final Set<View> PENDING_NORMALIZE = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<View, Boolean>()));
     private static final Set<View> PENDING_SETUP = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<View, Boolean>()));
+    private static final Set<LinearLayout> TRACKED_LEFT_CONTAINERS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<LinearLayout, Boolean>()));
     private static final Map<View, Integer> STATUS_BAR_GEN = Collections.synchronizedMap(new WeakHashMap<View, Integer>());
     private static final AtomicInteger NEXT_SETUP_GEN = new AtomicInteger(1);
     private static final ThreadLocal<Boolean> IS_NORMALIZING = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> IS_SETTING_UP = new ThreadLocal<Boolean>();
+
+    private static volatile Field cachedIconSpacingField;
+    private static volatile Field cachedBatteryChangedField;
+    private static volatile Class<?> cachedStatusBarIconViewCls;
+    private static volatile Field cachedIconViewBlockedField;
+    private static volatile Method cachedIsIconBlockedMethod;
+    private static volatile SharedPreferences cachedRemotePrefs;
+    private static volatile Map<View, LeftIconsHolder> cachedHolderMap;
+    private static volatile int lastLoggedGapX10 = Integer.MIN_VALUE;
 
     /** Cached resource ID for status_bar_island_padding (-1 = unresolved, 0 = missing). */
     private static volatile int islandPadResId = -1;
@@ -266,6 +280,11 @@ public final class LeftIconsHook {
         volatile Object darkDispatcher;
         volatile Object darkReceiver;
         volatile boolean endSideHidden;
+        volatile boolean roamingHiddenByIsland;
+        volatile boolean lastIslandShowing;
+        volatile Rect lastIslandRect;
+        volatile int lastIslandPad;
+        volatile int lastIslandTx;
 
         LeftIconsHolder(LinearLayout iconContainer, Object darkIconManager, Object iconController, Object injector, Object animatorController) {
             this.iconContainer = iconContainer;
@@ -277,38 +296,79 @@ public final class LeftIconsHook {
     }
 
     /**
-     * Font-independent crisp geometric "R" roaming glyph sized to match HyperOS 4 status bar
-     * icons with exact TRIM_GUARD_PX horizontal guard on each side for uniform optical spacing.
+     * Font-independent iOS-style roaming badge (SF Symbols r.square.fill aesthetic): a solid
+     * rounded-square badge with a transparent bold geometric "R" knocked out via Path.Op.DIFFERENCE
+     * so hardware-accelerated rendering and DarkIconDispatcher SRC_IN tinting both stay razor-sharp.
      */
     private static final class RoamingGlyphDrawable extends Drawable {
-        private static final float STROKE_W = 1.85f;
-        private static final float BBOX_LEFT = 0.875f;
-        private static final float BBOX_TOP = 1.075f;
-        private static final float BBOX_W = 8.75f;
-        private static final float BBOX_H = 11.85f;
+        private static final float BBOX_ORIGIN = 0.5f;
+        private static final float BBOX_SIZE = 23.0f;
+        private static final float CORNER_R = 5.6f;
 
         private final int intrinsicW;
         private final int intrinsicH;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path glyphPath = new Path();
+        private final Path badgePath = new Path();
         private final Path drawPath = new Path();
+        private final android.graphics.Matrix drawMatrix = new android.graphics.Matrix();
 
         RoamingGlyphDrawable(int intrinsicW, int intrinsicH) {
             this.intrinsicW = Math.max(4, intrinsicW);
-            this.intrinsicH = Math.max(6, intrinsicH);
+            this.intrinsicH = Math.max(4, intrinsicH);
             paint.setColor(Color.WHITE);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setStyle(Paint.Style.FILL);
 
-            // Normalized uppercase geometric R matching HyperOS signal badges
-            glyphPath.moveTo(1.8f, 12.0f);
-            glyphPath.lineTo(1.8f, 2.0f);
-            glyphPath.lineTo(5.6f, 2.0f);
-            glyphPath.cubicTo(9.0f, 2.0f, 9.0f, 7.1f, 5.6f, 7.1f);
-            glyphPath.lineTo(1.8f, 7.1f);
-            glyphPath.moveTo(5.0f, 7.1f);
-            glyphPath.lineTo(8.7f, 12.0f);
+            // Outer iOS rounded-square badge [0.5 .. 23.5]
+            badgePath.addRoundRect(
+                    BBOX_ORIGIN, BBOX_ORIGIN,
+                    BBOX_ORIGIN + BBOX_SIZE, BBOX_ORIGIN + BBOX_SIZE,
+                    CORNER_R, CORNER_R, Path.Direction.CW);
+
+            // Inner SF-Pro-inspired bold uppercase "R"
+            float sl = 7.0f;
+            float sv = 2.65f;
+            float t = 5.5f;
+            float b = 18.5f;
+            float sh = 2.35f;
+            float cy = 9.45f;
+            float orad = 3.95f;
+            float irad = orad - sh;
+            float cx = 12.95f;
+
+            Path rPath = new Path();
+            Path tmp = new Path();
+
+            rPath.addRect(sl, t, sl + sv, b, Path.Direction.CW);
+
+            tmp.addRect(sl, t, cx, t + sh, Path.Direction.CW);
+            rPath.op(tmp, Path.Op.UNION);
+
+            tmp.reset();
+            tmp.addRect(sl, cy + orad - sh, cx, cy + orad, Path.Direction.CW);
+            rPath.op(tmp, Path.Op.UNION);
+
+            tmp.reset();
+            tmp.addOval(cx - orad, cy - orad, cx + orad, cy + orad, Path.Direction.CW);
+            rPath.op(tmp, Path.Op.UNION);
+
+            // Cut out the inner counter of the R bowl
+            Path hole = new Path();
+            hole.addRect(sl + sv, t + sh, cx, cy + orad - sh, Path.Direction.CW);
+            tmp.reset();
+            tmp.addOval(cx - irad, cy - irad, cx + irad, cy + irad, Path.Direction.CW);
+            hole.op(tmp, Path.Op.UNION);
+            rPath.op(hole, Path.Op.DIFFERENCE);
+
+            // Diagonal right leg
+            tmp.reset();
+            tmp.moveTo(11.15f, 12.4f);
+            tmp.lineTo(13.85f, 12.4f);
+            tmp.lineTo(17.3f, 18.5f);
+            tmp.lineTo(14.3f, 18.5f);
+            tmp.close();
+            rPath.op(tmp, Path.Op.UNION);
+
+            badgePath.op(rPath, Path.Op.DIFFERENCE);
         }
 
         @Override
@@ -328,19 +388,16 @@ public final class LeftIconsHook {
             int bh = b.height();
             if (bw <= TRIM_GUARD_PX * 2 || bh <= 2) return;
             float availW = Math.max(1f, bw - TRIM_GUARD_PX * 2f);
-            float scale = Math.min(availW / BBOX_W, (float) bh / BBOX_H);
-            float drawW = BBOX_W * scale;
-            float drawH = BBOX_H * scale;
-            float dx = b.left + (bw - drawW) * 0.5f - BBOX_LEFT * scale;
-            float dy = b.top + (bh - drawH) * 0.5f - BBOX_TOP * scale;
+            float scale = Math.min(availW / BBOX_SIZE, (float) bh / BBOX_SIZE);
+            float drawSize = BBOX_SIZE * scale;
+            float dx = b.left + (bw - drawSize) * 0.5f - BBOX_ORIGIN * scale;
+            float dy = b.top + (bh - drawSize) * 0.5f - BBOX_ORIGIN * scale;
 
-            android.graphics.Matrix m = new android.graphics.Matrix();
-            m.setScale(scale, scale);
-            m.postTranslate(dx, dy);
-            drawPath.set(glyphPath);
-            drawPath.transform(m);
-
-            paint.setStrokeWidth(Math.max(1f, STROKE_W * scale));
+            drawMatrix.reset();
+            drawMatrix.setScale(scale, scale);
+            drawMatrix.postTranslate(dx, dy);
+            drawPath.set(badgePath);
+            drawPath.transform(drawMatrix);
             canvas.drawPath(drawPath, paint);
         }
 
@@ -765,6 +822,10 @@ public final class LeftIconsHook {
             }
         }
 
+        boolean isRoamingActive() {
+            return roamingActive;
+        }
+
         void syncRoamingView(final LeftIconsHolder holder) {
             if (holder == null || holder.roamingView == null) return;
             final ImageView rv = holder.roamingView;
@@ -772,7 +833,7 @@ public final class LeftIconsHook {
                 @Override
                 public void run() {
                     if (rv.getParent() == null) return;
-                    int wantVis = !roamingActive
+                    int wantVis = (!roamingActive || holder.roamingHiddenByIsland)
                             ? View.GONE
                             : (holder.endSideHidden ? View.INVISIBLE : View.VISIBLE);
                     if (rv.getVisibility() != wantVis) {
@@ -792,13 +853,7 @@ public final class LeftIconsHook {
 
         void syncRoamingStartPadding(ImageView rv, LinearLayout iconContainer) {
             if (rv == null || iconContainer == null) return;
-            int wantPad = hasVisibleLeftIcon(iconContainer, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked)
-                    ? Math.max(0, dpToPxF(rv, TARGET_VISUAL_GAP_DP) - TRIM_GUARD_PX * 2)
-                    : 0;
-            if (rv.getPaddingStart() != wantPad || rv.getPaddingEnd() != 0
-                    || rv.getPaddingTop() != 0 || rv.getPaddingBottom() != 0) {
-                rv.setPaddingRelative(wantPad, 0, 0, 0);
-            }
+            syncLeftGapMargins(iconContainer, rv, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked);
         }
 
         Object attachDarkReceiver(Object dispatcher, final ImageView roamingView) {
@@ -1415,13 +1470,329 @@ public final class LeftIconsHook {
         return dpToPxF(view, dp);
     }
 
+    public static void setRemotePrefs(SharedPreferences prefs) {
+        cachedRemotePrefs = prefs;
+    }
+
+    private static void syncGapsFromRemotePrefs() {
+        SharedPreferences prefs = cachedRemotePrefs;
+        if (prefs == null) return;
+        try {
+            int latestIcon = Prefs.readLeftIconGapX10(prefs);
+            if (latestIcon != leftIconGapX10) {
+                leftIconGapX10 = latestIcon;
+            }
+            int latestClock = Prefs.readClockIconGapX10(prefs);
+            if (latestClock != clockIconGapX10) {
+                clockIconGapX10 = latestClock;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int getLeftIconSpacingPx(View view) {
+        int targetGap = dpToPxF(view, leftIconGapX10 / 10f);
+        return Math.max(0, targetGap - TRIM_GUARD_PX * 2);
+    }
+
+    private static int getClockIconGapPx(View view) {
+        int gapX10 = clockIconGapX10;
+        if (gapX10 == 0 || view == null) return 0;
+        return dpToPxF(view, gapX10 / 10f);
+    }
+
+    /**
+     * Sets physical left/right margins directly (clearing any relative marginStart/marginEnd flags).
+     * Required because leftIconsContainer uses an inverted LayoutDirection (RTL in LTR system),
+     * which causes View.resolveLayoutParams() to resolve marginStart onto rightMargin instead of leftMargin.
+     */
+    private static boolean setHorizontalMarginsPhysical(View view, int wantLeft, int wantRight) {
+        if (view == null) return false;
+        ViewGroup.LayoutParams rawLp = view.getLayoutParams();
+        if (!(rawLp instanceof ViewGroup.MarginLayoutParams)) return false;
+        ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) rawLp;
+        if (!mlp.isMarginRelative() && mlp.leftMargin == wantLeft && mlp.rightMargin == wantRight) {
+            return false;
+        }
+        if (mlp instanceof LinearLayout.LayoutParams || mlp.isMarginRelative()) {
+            LinearLayout.LayoutParams fresh = new LinearLayout.LayoutParams(mlp.width, mlp.height);
+            if (mlp instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) mlp;
+                fresh.weight = llp.weight;
+                fresh.gravity = llp.gravity;
+            }
+            fresh.setMargins(wantLeft, mlp.topMargin, wantRight, mlp.bottomMargin);
+            view.setLayoutParams(fresh);
+        } else {
+            mlp.setMargins(wantLeft, mlp.topMargin, wantRight, mlp.bottomMargin);
+            view.setLayoutParams(mlp);
+        }
+        return true;
+    }
+
+    private static boolean needsRoamingGapSync(ImageView rv, int wantRoamGap, boolean systemRtl) {
+        if (rv == null || rv.getParent() == null) return false;
+        int wantPadL = (wantRoamGap >= 0 && !systemRtl) ? wantRoamGap : 0;
+        int wantPadR = (wantRoamGap >= 0 && systemRtl) ? wantRoamGap : 0;
+        int wantMargL = (wantRoamGap < 0 && !systemRtl) ? wantRoamGap : 0;
+        int wantMargR = (wantRoamGap < 0 && systemRtl) ? wantRoamGap : 0;
+        if (rv.getPaddingLeft() != wantPadL || rv.getPaddingRight() != wantPadR
+                || rv.getPaddingTop() != 0 || rv.getPaddingBottom() != 0) {
+            return true;
+        }
+        ViewGroup.LayoutParams rLp = rv.getLayoutParams();
+        if (rLp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams rmlp = (ViewGroup.MarginLayoutParams) rLp;
+            if (rmlp.isMarginRelative() || rmlp.leftMargin != wantMargL || rmlp.rightMargin != wantMargR) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Synchronizes physical horizontal margins on leftIconsContainer (clock ↔ first icon when left icons exist)
+     * and optional roamingView (icon ↔ R when left icons exist, or clock ↔ R when R is alone).
+     * Non-negative roaming gaps are applied via physical padding on roamingView (so its measuredWidth directly
+     * reflects the spacing, matching the proven v1.0.14 behavior), while negative clock gaps when R is alone
+     * use physical left/right margins.
+     */
+    private static boolean syncLeftGapMargins(
+            LinearLayout iconContainer,
+            ImageView roamingView,
+            Class<?> statusBarIconViewCls,
+            Field fIconViewBlocked,
+            Method mIsIconBlocked
+    ) {
+        if (iconContainer == null) return false;
+        syncGapsFromRemotePrefs();
+        boolean systemRtl = isSystemLayoutRtl(iconContainer);
+        boolean hasLeft = hasVisibleLeftIcon(iconContainer, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked);
+        int clockPx = getClockIconGapPx(iconContainer);
+        int iconPx = getLeftIconSpacingPx(iconContainer);
+        boolean changed = false;
+
+        int wantContainerMargin = hasLeft ? clockPx : 0;
+        int wantIcLeft = systemRtl ? 0 : wantContainerMargin;
+        int wantIcRight = systemRtl ? wantContainerMargin : 0;
+        if (setHorizontalMarginsPhysical(iconContainer, wantIcLeft, wantIcRight)) {
+            changed = true;
+            ReflectHook.logI("[spacing] clockMargin -> L=" + wantIcLeft + " R=" + wantIcRight
+                    + " (clockX10=" + clockIconGapX10 + " hasLeft=" + hasLeft + " sysRtl=" + systemRtl + ")");
+        }
+
+        if (roamingView != null && roamingView.getParent() != null) {
+            int wantRoamGap = hasLeft ? iconPx : clockPx;
+            int wantPadL = (wantRoamGap >= 0 && !systemRtl) ? wantRoamGap : 0;
+            int wantPadR = (wantRoamGap >= 0 && systemRtl) ? wantRoamGap : 0;
+            int wantMargL = (wantRoamGap < 0 && !systemRtl) ? wantRoamGap : 0;
+            int wantMargR = (wantRoamGap < 0 && systemRtl) ? wantRoamGap : 0;
+            boolean roamChanged = false;
+            if (roamingView.getPaddingLeft() != wantPadL || roamingView.getPaddingRight() != wantPadR
+                    || roamingView.getPaddingTop() != 0 || roamingView.getPaddingBottom() != 0) {
+                roamingView.setPadding(wantPadL, 0, wantPadR, 0);
+                roamChanged = true;
+            }
+            if (setHorizontalMarginsPhysical(roamingView, wantMargL, wantMargR)) {
+                roamChanged = true;
+            }
+            if (roamChanged) {
+                changed = true;
+                ReflectHook.logI("[spacing] roamingGap -> padL=" + wantPadL + " padR=" + wantPadR
+                        + " margL=" + wantMargL + " margR=" + wantMargR
+                        + " (hasLeft=" + hasLeft + " iconX10=" + leftIconGapX10
+                        + " clockX10=" + clockIconGapX10 + " sysRtl=" + systemRtl + ")");
+            }
+        }
+        return changed;
+    }
+
+    private static LeftIconsHolder findHolderForContainer(LinearLayout container, Map<View, LeftIconsHolder> holderMap) {
+        if (container == null || holderMap == null) return null;
+        synchronized (holderMap) {
+            for (LeftIconsHolder h : holderMap.values()) {
+                if (h != null && h.iconContainer == container) {
+                    return h;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Hides or restores the sibling leftRoamingIcon ([R] badge) when Super Island expands into its
+     * horizontal screen span, with 2 dp hysteresis on restore so spring animations never flicker.
+     */
+    private static void updateRoamingIslandAvoidance(
+            LinearLayout container,
+            Map<View, LeftIconsHolder> holderMap,
+            boolean showing,
+            Rect islandRect,
+            int pad,
+            int tx,
+            int containerLocX,
+            int containerWidth,
+            int containerIslandNewWidth,
+            boolean parentRtl,
+            int[] roamLocBuf,
+            Class<?> statusBarIconViewCls,
+            Field fIconViewBlocked,
+            Method mIsIconBlocked
+    ) {
+        LeftIconsHolder holder = findHolderForContainer(container, holderMap);
+        if (holder == null) return;
+        holder.lastIslandShowing = showing;
+        holder.lastIslandRect = (showing && islandRect != null) ? new Rect(islandRect) : null;
+        holder.lastIslandPad = pad;
+        holder.lastIslandTx = tx;
+
+        RoamingLeftController rc = activeRoamingController;
+        ImageView rv = holder.roamingView;
+        if (rc == null || rv == null || rv.getParent() == null) return;
+
+        if (!showing || islandRect == null || islandRect.isEmpty()) {
+            if (holder.roamingHiddenByIsland) {
+                holder.roamingHiddenByIsland = false;
+                ReflectHook.logI("[roam] island cleared -> restore leftRoamingIcon");
+                rc.syncRoamingView(holder);
+            }
+            return;
+        }
+
+        boolean shouldHide;
+        if (containerIslandNewWidth > 0) {
+            // Super Island already reached leftIconsContainer (closer to the clock than [R]),
+            // so [R] is completely inside the island zone.
+            shouldHide = true;
+        } else {
+            int roamEdge;
+            if (rv.getVisibility() == View.VISIBLE && rv.getWidth() > 0) {
+                getLocationNoTransform(rv, roamLocBuf);
+                roamEdge = parentRtl ? roamLocBuf[0] : (roamLocBuf[0] + rv.getWidth());
+            } else {
+                boolean hasLeft = hasVisibleLeftIcon(container, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked);
+                int roamGap = hasLeft ? getLeftIconSpacingPx(container) : getClockIconGapPx(container);
+                Drawable dr = rv.getDrawable();
+                int roamGlyphW = (dr != null && dr.getIntrinsicWidth() > 0)
+                        ? dr.getIntrinsicWidth()
+                        : dpToPxF(container, 13f);
+                roamEdge = parentRtl
+                        ? (containerLocX - roamGap - roamGlyphW)
+                        : (containerLocX + containerWidth + roamGap + roamGlyphW);
+            }
+            int overlap = parentRtl
+                    ? (((islandRect.right + pad) + tx) - roamEdge)
+                    : (roamEdge - ((islandRect.left - pad) + tx));
+            int hysteresis = dpToPx(container, 2);
+            shouldHide = holder.roamingHiddenByIsland ? (overlap > -hysteresis) : (overlap > 0);
+        }
+
+        if (holder.roamingHiddenByIsland != shouldHide) {
+            holder.roamingHiddenByIsland = shouldHide;
+            if (rc.isRoamingActive()) {
+                ReflectHook.logI("[roam] island avoid -> hidden=" + shouldHide
+                        + " containerIslandW=" + containerIslandNewWidth
+                        + " islandRect=" + islandRect);
+                rc.syncRoamingView(holder);
+            }
+        }
+    }
+
+    private static void markBatteryChanged(LinearLayout container, Field fBatteryChanged) {
+        if (container == null) return;
+        if (fBatteryChanged != null) {
+            try {
+                fBatteryChanged.setBoolean(container, true);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        ReflectHook.setBooleanFieldSilently(container, "batteryChanged", true);
+    }
+
+    /**
+     * Live-updates left icon & clock-to-first-icon spacing from RemotePreferences and schedules
+     * safe layout refreshes outside active traversal passes.
+     */
+    public static void updateLeftSpacing(int leftX10, int clockX10) {
+        leftIconGapX10 = Prefs.clampGapX10(leftX10, Prefs.MIN_LEFT_ICON_GAP_X10, Prefs.MAX_LEFT_ICON_GAP_X10);
+        clockIconGapX10 = Prefs.clampGapX10(clockX10, Prefs.MIN_CLOCK_ICON_GAP_X10, Prefs.MAX_CLOCK_ICON_GAP_X10);
+        MAIN_HANDLER.post(new Runnable() {
+            @Override
+            public void run() {
+                final Field fSpacing = cachedIconSpacingField;
+                final Field fBatChanged = cachedBatteryChangedField;
+                final Class<?> sbIconCls = cachedStatusBarIconViewCls;
+                final Field fBlocked = cachedIconViewBlockedField;
+                final Method mBlocked = cachedIsIconBlockedMethod;
+                final Map<View, LeftIconsHolder> hMap = cachedHolderMap;
+                final ArrayList<LinearLayout> lefts;
+                synchronized (TRACKED_LEFT_CONTAINERS) {
+                    lefts = new ArrayList<LinearLayout>(TRACKED_LEFT_CONTAINERS);
+                }
+                ReflectHook.logI("[spacing] live apply iconX10=" + leftIconGapX10
+                        + " clockX10=" + clockIconGapX10
+                        + " containers=" + lefts.size());
+                for (final LinearLayout c : lefts) {
+                    if (c == null || c.getParent() == null) continue;
+                    postOutsideLayout(c, new Runnable() {
+                        @Override
+                        public void run() {
+                            if (c.getParent() == null || !isLeftContainer(c)) return;
+                            applyUniformIconSpacing(c, fSpacing, "liveSpacing");
+                            ViewParent p = c.getParent();
+                            ImageView rv = null;
+                            LeftIconsHolder holder = findHolderForContainer(c, hMap);
+                            if (holder != null && holder.roamingView != null && holder.roamingView.getParent() != null) {
+                                rv = holder.roamingView;
+                            } else if (p instanceof ViewGroup) {
+                                View rvObj = ((ViewGroup) p).findViewWithTag(LEFT_ROAMING_TAG);
+                                if (rvObj instanceof ImageView) {
+                                    rv = (ImageView) rvObj;
+                                }
+                            }
+                            syncLeftGapMargins(c, rv, sbIconCls, fBlocked, mBlocked);
+                            markBatteryChanged(c, fBatChanged);
+                            c.forceLayout();
+                            c.requestLayout();
+                            c.invalidate();
+                            if (rv != null) {
+                                rv.forceLayout();
+                                rv.requestLayout();
+                                rv.invalidate();
+                            }
+                            if (p instanceof View) {
+                                ((View) p).forceLayout();
+                                ((View) p).requestLayout();
+                                ((View) p).invalidate();
+                            }
+                            ReflectHook.logI("[spacing] live done iconX10=" + leftIconGapX10
+                                    + " clockX10=" + clockIconGapX10
+                                    + " iconPx=" + getLeftIconSpacingPx(c)
+                                    + " clockPx=" + getClockIconGapPx(c)
+                                    + " rv=" + (rv != null)
+                                    + " rvVis=" + (rv != null ? rv.getVisibility() : -1)
+                                    + " rvPadL=" + (rv != null ? rv.getPaddingLeft() : -1)
+                                    + " cW=" + c.getWidth()
+                                    + " cChildren=" + c.getChildCount());
+                        }
+                    }, MAX_LAYOUT_DEFERRALS);
+                }
+            }
+        });
+    }
+
     /**
      * Fixes HyperOS 4's MiuiStatusIconContainer.reloadDimens$3() initializing iconSpacing=6500 px
      * and enforces uniform clock-matched edge-to-edge rhythm across optically trimmed left icons.
      * Only touches our tagged leftIconsContainer.
+     *
+     * @return true if iconSpacing was modified
      */
-    private static void applyUniformIconSpacing(LinearLayout container, Field fIconSpacing, String when) {
-        if (!isLeftContainer(container)) return;
+    private static boolean applyUniformIconSpacing(LinearLayout container, Field fIconSpacing, String when) {
+        if (!isLeftContainer(container)) return false;
+        TRACKED_LEFT_CONTAINERS.add(container);
+        syncGapsFromRemotePrefs();
         int cur;
         if (fIconSpacing != null) {
             try {
@@ -1432,10 +1803,9 @@ public final class LeftIconsHook {
         } else {
             cur = ReflectHook.getIntFieldSilently(container, "iconSpacing", 0);
         }
-        int targetGap = dpToPxF(container, TARGET_VISUAL_GAP_DP);
-        int target = Math.max(0, targetGap - TRIM_GUARD_PX * 2);
-        if (cur == target) return;
-        int maxSane = dpToPx(container, 12);
+        int target = getLeftIconSpacingPx(container);
+        if (cur == target) return false;
+        int maxSane = Math.max(dpToPx(container, 12), target + dpToPx(container, 2));
         boolean wasBroken = (cur < 0 || cur > maxSane);
         boolean wrote = false;
         if (fIconSpacing != null) {
@@ -1448,9 +1818,16 @@ public final class LeftIconsHook {
         if (!wrote) {
             wrote = ReflectHook.setIntFieldSilently(container, "iconSpacing", target);
         }
-        if (wrote && (wasBroken || ReflectHook.debug)) {
-            ReflectHook.logI("[fix] applyUniformIconSpacing (" + when + "): raw=" + cur + " -> " + target);
+        if (wrote) {
+            boolean gapChanged = lastLoggedGapX10 != leftIconGapX10;
+            if (wasBroken || ReflectHook.debug || gapChanged
+                    || "setup".equals(when) || "liveSpacing".equals(when)) {
+                lastLoggedGapX10 = leftIconGapX10;
+                ReflectHook.logI("[spacing] iconSpacing (" + when + "): raw=" + cur
+                        + " -> " + target + " (gapX10=" + leftIconGapX10 + ")");
+            }
         }
+        return wrote;
     }
 
     private static String buildOpticalCacheKey(
@@ -1530,7 +1907,7 @@ public final class LeftIconsHook {
             return null;
         }
         String slot = resolveSlotName(child, mGetSlot);
-        int targetGap = dpToPxF(child, TARGET_VISUAL_GAP_DP);
+        int targetGap = dpToPxF(child, leftIconGapX10 / 10f);
         int spacing = Math.max(0, targetGap - TRIM_GUARD_PX * 2);
         logTrimOnce("ok:" + slot + ":" + (key != null ? key : (orig.getClass().getSimpleName() + ":" + w + "x" + h)),
                 "[trim] slot=" + slot + " cls=" + orig.getClass().getSimpleName()
@@ -2388,8 +2765,8 @@ public final class LeftIconsHook {
                 ImageView roamingView = new ImageView(mStatusBar.getContext());
                 roamingView.setTag(LEFT_ROAMING_TAG);
                 roamingView.setScaleType(ImageView.ScaleType.CENTER);
-                roamingView.setImageDrawable(new RoamingGlyphDrawable(
-                        dpToPxF(mStatusBar, 9.5f), dpToPxF(mStatusBar, 13.0f)));
+                int roamSize = dpToPxF(mStatusBar, 12.5f);
+                roamingView.setImageDrawable(new RoamingGlyphDrawable(roamSize + TRIM_GUARD_PX * 2, roamSize));
                 roamingView.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
                 roamingView.setVisibility(View.GONE);
                 LinearLayout.LayoutParams roamLp = new LinearLayout.LayoutParams(
@@ -2416,6 +2793,7 @@ public final class LeftIconsHook {
                 normalizeLeftIconView(iconContainer.getChildAt(i), statusBarIconViewCls,
                         fIconViewBlocked, mIsIconBlocked, fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
             }
+            syncLeftGapMargins(iconContainer, holder.roamingView, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked);
             if (rc != null) {
                 rc.syncRoamingView(holder);
             }
@@ -2429,11 +2807,36 @@ public final class LeftIconsHook {
     }
 
     public static void install(final ClassLoader cl, final HashSet<String> leftIcons, boolean nativeMode) {
-        install(cl, leftIcons, nativeMode, true, true);
+        install(cl, leftIcons, nativeMode, true, true,
+                Prefs.DEFAULT_LEFT_ICON_GAP_X10, Prefs.DEFAULT_CLOCK_ICON_GAP_X10);
     }
 
     public static void install(final ClassLoader cl, final HashSet<String> leftIcons, boolean nativeMode, boolean hideBig5gMode) {
-        install(cl, leftIcons, nativeMode, hideBig5gMode, true);
+        install(cl, leftIcons, nativeMode, hideBig5gMode, true,
+                Prefs.DEFAULT_LEFT_ICON_GAP_X10, Prefs.DEFAULT_CLOCK_ICON_GAP_X10);
+    }
+
+    public static void install(
+            final ClassLoader cl,
+            final HashSet<String> leftIcons,
+            boolean nativeMode,
+            boolean hideBig5gMode,
+            boolean hideHotspotOnIslandMode
+    ) {
+        install(cl, leftIcons, nativeMode, hideBig5gMode, hideHotspotOnIslandMode,
+                Prefs.DEFAULT_LEFT_ICON_GAP_X10, Prefs.DEFAULT_CLOCK_ICON_GAP_X10);
+    }
+
+    public static void install(
+            final ClassLoader cl,
+            final HashSet<String> leftIcons,
+            boolean nativeMode,
+            boolean hideBig5gMode,
+            boolean hideHotspotOnIslandMode,
+            int leftGapX10
+    ) {
+        install(cl, leftIcons, nativeMode, hideBig5gMode, hideHotspotOnIslandMode,
+                leftGapX10, Prefs.DEFAULT_CLOCK_ICON_GAP_X10);
     }
 
     @SuppressWarnings("unchecked")
@@ -2442,12 +2845,16 @@ public final class LeftIconsHook {
             final HashSet<String> leftIcons,
             boolean nativeMode,
             boolean hideBig5gMode,
-            boolean hideHotspotOnIslandMode
+            boolean hideHotspotOnIslandMode,
+            int leftGapX10,
+            int clockGapX10
     ) {
         if (cl == null || leftIcons == null || leftIcons.isEmpty()) return;
         nativeCompat = nativeMode;
         islandHideBig5g = hideBig5gMode;
         hotspotHideOnIsland = hideHotspotOnIslandMode;
+        leftIconGapX10 = Prefs.clampGapX10(leftGapX10, Prefs.MIN_LEFT_ICON_GAP_X10, Prefs.MAX_LEFT_ICON_GAP_X10);
+        clockIconGapX10 = Prefs.clampGapX10(clockGapX10, Prefs.MIN_CLOCK_ICON_GAP_X10, Prefs.MAX_CLOCK_ICON_GAP_X10);
         hotspotIslandShowing = false;
         hotspotSystemVisible = false;
         ACTIVE_HOTSPOT_ISLANDS.clear();
@@ -2458,12 +2865,15 @@ public final class LeftIconsHook {
         }
         ReflectHook.logI("[init] native compat mode = " + nativeCompat
                 + ", islandHideBig5g = " + islandHideBig5g
-                + ", hotspotHideOnIsland = " + hotspotHideOnIsland);
+                + ", hotspotHideOnIsland = " + hotspotHideOnIsland
+                + ", leftIconGapX10 = " + leftIconGapX10
+                + ", clockIconGapX10 = " + clockIconGapX10);
 
         final ArrayList<String> leftBlockList = new ArrayList<String>();
         final ArrayList<String> keyguardRightBlockList = new ArrayList<String>();
         final Set<String> knownBlockedSlots = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
         final Map<View, LeftIconsHolder> holderMap = Collections.synchronizedMap(new WeakHashMap<View, LeftIconsHolder>());
+        cachedHolderMap = holderMap;
         // [0]=iconController, [1]=darkIconDispatcher, [2]=factory, [3]=createMethod, [4]=injector
         final AtomicReferenceArray<Object> diRefs = new AtomicReferenceArray<Object>(5);
 
@@ -2474,6 +2884,7 @@ public final class LeftIconsHook {
                 "com.android.systemui.statusbar.StatusIconDisplayable", cl);
         final Class<?> statusBarIconViewCls = ReflectHook.findClassIfExists(
                 "com.android.systemui.statusbar.StatusBarIconView", cl);
+        cachedStatusBarIconViewCls = statusBarIconViewCls;
         final Class<?> statusBarIconCls = ReflectHook.findClassIfExists(
                 "com.android.internal.statusbar.StatusBarIcon", cl);
         final Class<?> islandMonitorCls = ReflectHook.findClassIfExists(
@@ -2495,16 +2906,20 @@ public final class LeftIconsHook {
         final Field fInjIslandInWidth = ReflectHook.resolveField(modernMobileInjectorCls, "islandInWidth");
 
         final Field fIconSpacing = ReflectHook.resolveField(iconsContainerCls, "iconSpacing");
+        cachedIconSpacingField = fIconSpacing;
         final Field fBatteryChanged = ReflectHook.resolveField(iconsContainerCls, "batteryChanged");
+        cachedBatteryChangedField = fBatteryChanged;
         final Field fIslandWidthChanged = ReflectHook.resolveField(iconsContainerCls, "islandWidthChanged");
         final Field fIslandAnimate = ReflectHook.resolveField(iconsContainerCls, "islandAnimate");
         final Field fIgnoredSlots = ReflectHook.resolveField(iconsContainerCls, "ignoredSlots");
         final Method mGetLayoutFrom = ReflectHook.resolveMethod(iconsContainerCls, "getLayoutFrom");
 
         final Method mIsIconBlocked = ReflectHook.resolveMethod(displayableCls, "isIconBlocked");
+        cachedIsIconBlockedMethod = mIsIconBlocked;
         final Method mGetSlot = ReflectHook.resolveMethod(displayableCls, "getSlot");
 
         final Field fIconViewBlocked = ReflectHook.resolveField(statusBarIconViewCls, "mBlocked");
+        cachedIconViewBlockedField = fIconViewBlocked;
         final Field fIconViewIcon = ReflectHook.resolveField(statusBarIconViewCls, "mIcon");
         final Field fSbIconDrawableIcon = ReflectHook.resolveField(statusBarIconCls, "icon");
         final Field fSbIconLevel = ReflectHook.resolveField(statusBarIconCls, "iconLevel");
@@ -2972,7 +3387,7 @@ public final class LeftIconsHook {
                     "onMeasure",
                     int.class,
                     int.class,
-                    new MethodHook() {
+                    new MethodHook(XposedInterface.PRIORITY_LOWEST) {
                         @Override
                         protected void before(HookParam param) {
                             Object self = param.getThisObject();
@@ -2999,30 +3414,49 @@ public final class LeftIconsHook {
                                         fIconViewBlocked, mIsIconBlocked,
                                         fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
                             }
-                            final RoamingLeftController rc = activeRoamingController;
-                            if (rc != null) {
+                            boolean systemRtl = isSystemLayoutRtl(c);
+                            boolean hasLeft = hasVisibleLeftIcon(c, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked);
+                            int wantContainerMargin = hasLeft ? getClockIconGapPx(c) : 0;
+                            int wantIcLeft = systemRtl ? 0 : wantContainerMargin;
+                            int wantIcRight = systemRtl ? wantContainerMargin : 0;
+                            boolean needMarginSync = false;
+                            ViewGroup.LayoutParams icLp = c.getLayoutParams();
+                            if (icLp instanceof ViewGroup.MarginLayoutParams) {
+                                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) icLp;
+                                if (mlp.isMarginRelative() || mlp.leftMargin != wantIcLeft || mlp.rightMargin != wantIcRight) {
+                                    needMarginSync = true;
+                                }
+                            }
+                            ImageView rvFound = null;
+                            LeftIconsHolder holder = findHolderForContainer(c, holderMap);
+                            if (holder != null && holder.roamingView != null && holder.roamingView.getParent() != null) {
+                                rvFound = holder.roamingView;
+                            } else {
                                 ViewParent parent = c.getParent();
                                 if (parent instanceof ViewGroup) {
                                     View rvObj = ((ViewGroup) parent).findViewWithTag(LEFT_ROAMING_TAG);
-                                    if (rvObj instanceof ImageView && rvObj.getVisibility() == View.VISIBLE) {
-                                        final ImageView rv = (ImageView) rvObj;
-                                        int wantPad = hasVisibleLeftIcon(c, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked)
-                                                ? Math.max(0, dpToPxF(rv, TARGET_VISUAL_GAP_DP) - TRIM_GUARD_PX * 2)
-                                                : 0;
-                                        if (rv.getPaddingStart() != wantPad || rv.getPaddingEnd() != 0
-                                                || rv.getPaddingTop() != 0 || rv.getPaddingBottom() != 0) {
-                                            final LinearLayout ic = c;
-                                            postOutsideLayout(rv, new Runnable() {
-                                                @Override
-                                                public void run() {
-                                                    if (rv.getParent() != null && ic.getParent() != null) {
-                                                        rc.syncRoamingStartPadding(rv, ic);
-                                                    }
-                                                }
-                                            }, MAX_LAYOUT_DEFERRALS);
-                                        }
+                                    if (rvObj instanceof ImageView) {
+                                        rvFound = (ImageView) rvObj;
                                     }
                                 }
+                            }
+                            if (!needMarginSync && rvFound != null && rvFound.getVisibility() == View.VISIBLE) {
+                                int wantRoamGap = hasLeft ? getLeftIconSpacingPx(c) : getClockIconGapPx(c);
+                                if (needsRoamingGapSync(rvFound, wantRoamGap, systemRtl)) {
+                                    needMarginSync = true;
+                                }
+                            }
+                            if (needMarginSync) {
+                                final LinearLayout ic = c;
+                                final ImageView rv = rvFound;
+                                postOutsideLayout(ic, new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (ic.getParent() != null) {
+                                            syncLeftGapMargins(ic, rv, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked);
+                                        }
+                                    }
+                                }, MAX_LAYOUT_DEFERRALS);
                             }
                         }
 
@@ -3043,9 +3477,15 @@ public final class LeftIconsHook {
             );
         }
 
-        // 5. Super Island automatic avoidance for leftIconsContainer (left-side mirror geometry).
+        // 5. Super Island automatic avoidance for leftIconsContainer & leftRoamingIcon (left-side mirror geometry).
         // Experimental mode only: in native compat mode the stock container handles avoidance itself.
         final ThreadLocal<int[]> locBufTl = new ThreadLocal<int[]>() {
+            @Override
+            protected int[] initialValue() {
+                return new int[2];
+            }
+        };
+        final ThreadLocal<int[]> roamLocBufTl = new ThreadLocal<int[]>() {
             @Override
             protected int[] initialValue() {
                 return new int[2];
@@ -3092,14 +3532,16 @@ public final class LeftIconsHook {
                                 } catch (Throwable ignored) {
                                 }
 
-                                int newWidth;
+                                int newWidth = -1;
                                 int containerWidth = container.getWidth();
-                                if (containerWidth == 0 || !showing) {
-                                    newWidth = -1;
-                                } else {
+                                int pad = 0;
+                                int tx = 0;
+                                int containerLocX = 0;
+                                boolean parentRtl = isSystemLayoutRtl(container);
+                                if (showing) {
                                     int[] locBuf = locBufTl.get();
                                     getLocationNoTransform(container, locBuf);
-                                    int pad = 0;
+                                    containerLocX = locBuf[0];
                                     try {
                                         Resources res = container.getResources();
                                         int resId = islandPadResId;
@@ -3113,7 +3555,6 @@ public final class LeftIconsHook {
                                     } catch (Throwable ignored) {
                                     }
 
-                                    int tx = 0;
                                     try {
                                         Object islandController = mMonGetIslandController != null
                                                 ? mMonGetIslandController.invoke(monitor)
@@ -3138,16 +3579,34 @@ public final class LeftIconsHook {
                                     } catch (Throwable ignored) {
                                     }
 
-                                    boolean parentRtl = isSystemLayoutRtl(container);
-                                    if (!parentRtl) {
-                                        newWidth = (locBuf[0] + containerWidth) - (islandRect.left - pad) - tx;
-                                    } else {
-                                        newWidth = (islandRect.right + pad) - locBuf[0] + tx;
-                                    }
-                                    if (newWidth <= 0) {
-                                        newWidth = -1;
+                                    if (containerWidth > 0) {
+                                        if (!parentRtl) {
+                                            newWidth = (containerLocX + containerWidth) - (islandRect.left - pad) - tx;
+                                        } else {
+                                            newWidth = (islandRect.right + pad) - containerLocX + tx;
+                                        }
+                                        if (newWidth <= 0) {
+                                            newWidth = -1;
+                                        }
                                     }
                                 }
+
+                                updateRoamingIslandAvoidance(
+                                        container,
+                                        holderMap,
+                                        showing,
+                                        islandRect,
+                                        pad,
+                                        tx,
+                                        containerLocX,
+                                        containerWidth,
+                                        newWidth,
+                                        parentRtl,
+                                        roamLocBufTl.get(),
+                                        statusBarIconViewCls,
+                                        fIconViewBlocked,
+                                        mIsIconBlocked
+                                );
 
                                 int oldWidth = -1;
                                 try {
@@ -3265,33 +3724,61 @@ public final class LeftIconsHook {
                 int.class,
                 int.class,
                 int.class,
-                new MethodHook() {
+                new MethodHook(XposedInterface.PRIORITY_LOWEST) {
                     @Override
                     protected void before(HookParam param) {
                         Object self = param.getThisObject();
                         if (!(self instanceof LinearLayout)) return;
                         LinearLayout container = (LinearLayout) self;
                         if (!isLeftContainer(container)) return;
-                        applyUniformIconSpacing(container, fIconSpacing, "onLayout");
-                        if (!nativeCompat && Boolean.TRUE.equals(param.getArgs()[0])) {
-                            if (fBatteryChanged != null) {
-                                try {
-                                    fBatteryChanged.setBoolean(container, true);
-                                } catch (Throwable ignored) {
-                                }
-                            } else {
-                                ReflectHook.setBooleanFieldSilently(container, "batteryChanged", true);
-                            }
+                        boolean spacingChanged = applyUniformIconSpacing(container, fIconSpacing, "onLayout");
+                        if (spacingChanged || (!nativeCompat && Boolean.TRUE.equals(param.getArgs()[0]))) {
+                            markBatteryChanged(container, fBatteryChanged);
                         }
                     }
 
                     @Override
                     protected void after(HookParam param) {
-                        if (!islandHideBig5g) return;
                         Object self = param.getThisObject();
                         if (!(self instanceof LinearLayout)) return;
                         LinearLayout container = (LinearLayout) self;
-                        if (isLeftContainer(container)) return;
+                        if (isLeftContainer(container)) {
+                            if (!nativeCompat && Boolean.TRUE.equals(param.getArgs()[0])) {
+                                LeftIconsHolder holder = findHolderForContainer(container, holderMap);
+                                if (holder != null && holder.lastIslandShowing && holder.lastIslandRect != null
+                                        && !holder.lastIslandRect.isEmpty()) {
+                                    int[] locBuf = locBufTl.get();
+                                    getLocationNoTransform(container, locBuf);
+                                    boolean parentRtl = isSystemLayoutRtl(container);
+                                    int cw = container.getWidth();
+                                    int newW = -1;
+                                    if (cw > 0) {
+                                        newW = !parentRtl
+                                                ? ((locBuf[0] + cw) - (holder.lastIslandRect.left - holder.lastIslandPad) - holder.lastIslandTx)
+                                                : ((holder.lastIslandRect.right + holder.lastIslandPad) - locBuf[0] + holder.lastIslandTx);
+                                        if (newW <= 0) newW = -1;
+                                    }
+                                    updateRoamingIslandAvoidance(
+                                            container,
+                                            holderMap,
+                                            true,
+                                            holder.lastIslandRect,
+                                            holder.lastIslandPad,
+                                            holder.lastIslandTx,
+                                            locBuf[0],
+                                            cw,
+                                            newW,
+                                            parentRtl,
+                                            roamLocBufTl.get(),
+                                            statusBarIconViewCls,
+                                            fIconViewBlocked,
+                                            mIsIconBlocked
+                                    );
+                                }
+                            }
+                            return;
+                        }
+                        if (!islandHideBig5g) return;
                         applyRightMobileIslandOrder(
                                 container,
                                 modernMobileViewCls,
