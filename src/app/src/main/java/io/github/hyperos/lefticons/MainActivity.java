@@ -96,7 +96,7 @@ public class MainActivity extends Activity {
         headerCard.setPadding(dp(16), dp(16), dp(16), dp(16));
 
         TextView titleView = new TextView(this);
-        titleView.setText("状态栏图标左移 v1.0.12（HyperOS 4 专版）");
+        titleView.setText("状态栏图标左移 v1.0.13（HyperOS 4 专版）");
         titleView.setTextColor(textPrimary);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -151,6 +151,15 @@ public class MainActivity extends Activity {
         debugCard.setOrientation(LinearLayout.VERTICAL);
         debugCard.setBackground(cardBg(cardColor, strokeColor));
         debugCard.setPadding(dp(16), dp(4), dp(16), dp(4));
+        addSwitchRow(
+                debugCard,
+                "超级岛优先隐藏大 5G",
+                "右侧超级岛触及信号条时优先隐藏大 5G/4G，保留信号指示器（默认开启）",
+                Prefs.readIslandHideBig5g(localPrefs),
+                textPrimary,
+                textSecondary,
+                checked -> saveBoolean(Prefs.KEY_ISLAND_HIDE_BIG5G, checked)
+        );
         addSwitchRow(
                 debugCard,
                 "禁用实验性几何 Hook（诊断用）",
@@ -331,6 +340,7 @@ public class MainActivity extends Activity {
         ed.putBoolean(Prefs.KEY_ENABLED, Prefs.readEnabled(localPrefs));
         ed.putBoolean(Prefs.KEY_DEBUG, Prefs.readDebug(localPrefs));
         ed.putBoolean(Prefs.KEY_NATIVE, Prefs.readNative(localPrefs));
+        ed.putBoolean(Prefs.KEY_ISLAND_HIDE_BIG5G, Prefs.readIslandHideBig5g(localPrefs));
         for (Prefs.SlotItem item : Prefs.SLOTS) {
             ed.putBoolean(item.prefKey(), localPrefs.getBoolean(item.prefKey(), item.defaultEnabled));
         }

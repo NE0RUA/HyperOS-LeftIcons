@@ -16,6 +16,7 @@ public final class Prefs {
     // v2 key: semantics changed in 1.0.2 (only disables experimental geometry hooks,
     // animation wiring always stays on). New key so the old saved "true" doesn't carry over.
     public static final String KEY_NATIVE = "native_compat_v2";
+    public static final String KEY_ISLAND_HIDE_BIG5G = "island_hide_big5g";
     public static final String KEY_PREFIX_SLOT = "slot_";
     /** Virtual slot (not in config_statusBarIcons): splits roaming R indicator out of mobile signal. */
     public static final String SLOT_ROAMING = "roaming";
@@ -73,6 +74,11 @@ public final class Prefs {
         return prefs.getBoolean(KEY_NATIVE, false);
     }
 
+    public static boolean readIslandHideBig5g(SharedPreferences prefs) {
+        if (prefs == null) return true;
+        return prefs.getBoolean(KEY_ISLAND_HIDE_BIG5G, true);
+    }
+
     public static HashSet<String> readLeftSlots(SharedPreferences prefs) {
         HashSet<String> result = new HashSet<String>();
         for (SlotItem item : SLOTS) {
@@ -92,6 +98,7 @@ public final class Prefs {
         editor.putBoolean(KEY_ENABLED, true);
         editor.putBoolean(KEY_DEBUG, false);
         editor.putBoolean(KEY_NATIVE, false);
+        editor.putBoolean(KEY_ISLAND_HIDE_BIG5G, true);
         for (SlotItem item : SLOTS) {
             editor.putBoolean(item.prefKey(), item.defaultEnabled);
         }

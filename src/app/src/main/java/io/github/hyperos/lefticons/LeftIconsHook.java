@@ -375,6 +375,8 @@ public final class LeftIconsHook {
                 "com.android.systemui.statusbar.pipeline.mobile.ui.MobileUiAdapter";
         private static final String JAVA_ADAPTER_CLASS =
                 "com.android.systemui.util.kotlin.JavaAdapter";
+        private static final String JAVA_ADAPTER_KT_CLASS =
+                "com.android.systemui.util.kotlin.JavaAdapterKt";
 
         private final ClassLoader cl;
         private final Map<View, LeftIconsHolder> holderMap;
@@ -391,8 +393,8 @@ public final class LeftIconsHook {
         private volatile Object falseFlow;
         private volatile boolean roamingActive = false;
         private volatile boolean loggedTypeMismatch = false;
+        private volatile boolean loggedFirstEmit = false;
         private Method cachedCollectMethod;
-        private boolean collectLookupDone = false;
         private Method cachedExtGetTint;
         private boolean extTintLookupDone = false;
         private Object subIdsJob;
@@ -539,26 +541,45 @@ public final class LeftIconsHook {
 
         private void registerSubscription(final int subId, Object triple) {
             Object scope = ReflectHook.callMethodQuietly(triple, "getSecond");
-            Object miuiVm = ReflectHook.callMethodQuietly(triple, "getThird");
-            if (scope == null || miuiVm == null) return;
+            Object vmObj = ReflectHook.callMethodQuietly(triple, "getThird");
+            if (scope == null || vmObj == null) {
+                ReflectHook.logI("[roam] registerSubscription skipped subId=" + subId
+                        + " scope=" + (scope != null) + " vm=" + (vmObj != null));
+                return;
+            }
 
-            Object mobileFlow = origMobileRoamFlows.get(miuiVm);
+            // Verified on HyperOS 4 MiuiSystemUI (17.03.260226.r):
+            // MobileIconsViewModel.createViewModel(subId) returns Triple(MobileIconViewModel, ContextScope, MiuiMobileIconVMImpl).
+            // Unwrap MiuiCellularIconVM via getCellProvider() so we read its raw unmasked Flow fields instead of
+            // collecting MiuiMobileIconVMImpl's flatMapLatest (which calls our hooked getter and self-masks to false).
+            Object cellularVm = ReflectHook.callMethodQuietly(vmObj, "getCellProvider");
+            if (cellularVm == null) {
+                cellularVm = vmObj;
+            }
+
+            Object mobileFlow = ReflectHook.getObjectFieldSilently(cellularVm, "mobileRoamVisible");
             if (mobileFlow == null) {
-                // Trigger after-hook once so the real host flow is captured into origMobileRoamFlows.
-                Object res = ReflectHook.callMethodQuietly(miuiVm, "getMobileRoamVisible");
-                mobileFlow = origMobileRoamFlows.get(miuiVm);
+                mobileFlow = origMobileRoamFlows.get(cellularVm);
+            }
+            if (mobileFlow == null) {
+                Object res = ReflectHook.callMethodQuietly(cellularVm, "getMobileRoamVisible");
+                mobileFlow = origMobileRoamFlows.get(cellularVm);
                 if (mobileFlow == null && res != null && res != falseFlow) {
                     mobileFlow = res;
                 }
             }
-            Object smallFlow = origSmallRoamFlows.get(miuiVm);
+            Object smallFlow = ReflectHook.getObjectFieldSilently(cellularVm, "smallRoamVisible");
             if (smallFlow == null) {
-                Object res = ReflectHook.callMethodQuietly(miuiVm, "getSmallRoamVisible");
-                smallFlow = origSmallRoamFlows.get(miuiVm);
+                smallFlow = origSmallRoamFlows.get(cellularVm);
+            }
+            if (smallFlow == null) {
+                Object res = ReflectHook.callMethodQuietly(cellularVm, "getSmallRoamVisible");
+                smallFlow = origSmallRoamFlows.get(cellularVm);
                 if (smallFlow == null && res != null && res != falseFlow) {
                     smallFlow = res;
                 }
             }
+            Object isRoamingFlow = ReflectHook.getObjectFieldSilently(cellularVm, "isRoaming");
 
             RoamSubState prev = subStates.remove(subId);
             if (prev != null) {
@@ -569,33 +590,50 @@ public final class LeftIconsHook {
 
             if (mobileFlow != null || smallFlow != null) {
                 state.hasVmFlow = true;
+                if (isRoamingFlow != null) {
+                    boolean initRoam = readBooleanFlowValue(isRoamingFlow);
+                    state.mobileRoam = initRoam;
+                    state.smallRoam = initRoam;
+                }
                 if (mobileFlow != null) {
-                    state.mobileRoam = readBooleanFlowValue(mobileFlow);
                     Object job = collectFlow(scope, mobileFlow, new Consumer<Object>() {
                         @Override
                         public void accept(final Object value) {
-                            updateSubFlag(subId, state, 0, extractBoolean(value));
+                            boolean b = extractBoolean(value);
+                            if (!loggedFirstEmit) {
+                                loggedFirstEmit = true;
+                                ReflectHook.logI("[roam] first emit mobileRoam=" + value + " -> " + b);
+                            }
+                            updateSubFlag(subId, state, 0, b);
                         }
                     });
                     if (job != null) state.jobs.add(job);
                 }
                 if (smallFlow != null) {
-                    state.smallRoam = readBooleanFlowValue(smallFlow);
                     Object job = collectFlow(scope, smallFlow, new Consumer<Object>() {
                         @Override
                         public void accept(final Object value) {
-                            updateSubFlag(subId, state, 1, extractBoolean(value));
+                            boolean b = extractBoolean(value);
+                            if (!loggedFirstEmit) {
+                                loggedFirstEmit = true;
+                                ReflectHook.logI("[roam] first emit smallRoam=" + value + " -> " + b);
+                            }
+                            updateSubFlag(subId, state, 1, b);
                         }
                     });
                     if (job != null) state.jobs.add(job);
                 }
             } else {
-                Object originInteractor = ReflectHook.callMethodQuietly(miuiVm, "getOriginIconInteractor");
-                Object fallbackFlow = originInteractor != null
-                        ? ReflectHook.callMethodQuietly(originInteractor, "isRoaming")
-                        : null;
+                Object fallbackFlow = isRoamingFlow;
                 if (fallbackFlow == null) {
-                    ReflectHook.logI("[roam] no roaming flow found for subId=" + subId);
+                    Object originInteractor = ReflectHook.callMethodQuietly(cellularVm, "getOriginIconInteractor");
+                    fallbackFlow = originInteractor != null
+                            ? ReflectHook.callMethodQuietly(originInteractor, "isRoaming")
+                            : null;
+                }
+                if (fallbackFlow == null) {
+                    ReflectHook.logI("[roam] no roaming flow found for subId=" + subId
+                            + " cellular=" + cellularVm.getClass().getSimpleName());
                     recomputeAndSync();
                     return;
                 }
@@ -608,8 +646,14 @@ public final class LeftIconsHook {
                 });
                 if (job != null) state.jobs.add(job);
             }
-            ReflectHook.logD("[roam] bound subId=" + subId + " hasVmFlow=" + state.hasVmFlow
-                    + " initial=" + state.isRoaming() + " jobs=" + state.jobs.size());
+            ReflectHook.logI("[roam] bound subId=" + subId
+                    + " vm=" + vmObj.getClass().getSimpleName()
+                    + " cellular=" + cellularVm.getClass().getSimpleName()
+                    + " mobileFlow=" + (mobileFlow != null)
+                    + " smallFlow=" + (smallFlow != null)
+                    + " isRoamingFlow=" + (isRoamingFlow != null)
+                    + " initial=" + state.isRoaming()
+                    + " jobs=" + state.jobs.size());
             recomputeAndSync();
         }
 
@@ -876,31 +920,31 @@ public final class LeftIconsHook {
         }
 
         private Method resolveCollectMethod(Object scope, Object flow) {
-            if (collectLookupDone) return cachedCollectMethod;
-            collectLookupDone = true;
-            Class<?> adapterCls = ReflectHook.findClassIfExists(JAVA_ADAPTER_CLASS, cl);
-            if (adapterCls == null) {
-                ReflectHook.logE("[roam] JavaAdapter not found", null);
-                return null;
-            }
-            for (Method m : adapterCls.getMethods()) {
-                Class<?>[] pts = m.getParameterTypes();
-                if (Modifier.isStatic(m.getModifiers())
-                        && "alwaysCollectFlow".equals(m.getName())
-                        && pts.length == 3
-                        && pts[0].isAssignableFrom(scope.getClass())
-                        && pts[1].isAssignableFrom(flow.getClass())
-                        && pts[2] == Consumer.class
-                        && m.getReturnType() != void.class) {
-                    m.setAccessible(true);
-                    cachedCollectMethod = m;
-                    break;
+            if (cachedCollectMethod != null) return cachedCollectMethod;
+            String[][] candidates = new String[][]{
+                    {JAVA_ADAPTER_CLASS, "alwaysCollectFlow"},
+                    {JAVA_ADAPTER_KT_CLASS, "collectFlow"}
+            };
+            for (String[] cand : candidates) {
+                Class<?> adapterCls = ReflectHook.findClassIfExists(cand[0], cl);
+                if (adapterCls == null) continue;
+                for (Method m : adapterCls.getMethods()) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (Modifier.isStatic(m.getModifiers())
+                            && cand[1].equals(m.getName())
+                            && pts.length == 3
+                            && pts[0].isAssignableFrom(scope.getClass())
+                            && pts[1].isAssignableFrom(flow.getClass())
+                            && pts[2] == Consumer.class) {
+                        m.setAccessible(true);
+                        cachedCollectMethod = m;
+                        return m;
+                    }
                 }
             }
-            if (cachedCollectMethod == null) {
-                ReflectHook.logE("[roam] JavaAdapter.alwaysCollectFlow(scope, flow, Consumer) not found", null);
-            }
-            return cachedCollectMethod;
+            ReflectHook.logE("[roam] collectFlow(scope, flow, Consumer) not found for scope="
+                    + scope.getClass().getName() + " flow=" + flow.getClass().getName(), null);
+            return null;
         }
 
         private static boolean readBooleanFlowValue(Object flow) {
@@ -964,6 +1008,150 @@ public final class LeftIconsHook {
     }
 
     private static volatile RoamingLeftController activeRoamingController;
+    private static volatile boolean islandHideBig5g = true;
+
+    private static volatile int idMobileGroup = -1;
+    private static volatile int idMobileTypeSingle = -1;
+    private static volatile int idMobileSignalContainer = -1;
+    private static final Set<View> HIDDEN_BIG5G_VIEWS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<View, Boolean>()));
+    private static final Map<View, Integer> HIDDEN_BIG5G_WIDTHS =
+            Collections.synchronizedMap(new WeakHashMap<View, Integer>());
+
+    private static void ensureMobileResIds(View view) {
+        if (idMobileGroup != -1 && idMobileTypeSingle != -1 && idMobileSignalContainer != -1) return;
+        try {
+            Resources res = view.getResources();
+            String pkg = view.getContext().getPackageName();
+            if (idMobileGroup == -1) {
+                idMobileGroup = res.getIdentifier("mobile_group", "id", pkg);
+            }
+            if (idMobileTypeSingle == -1) {
+                idMobileTypeSingle = res.getIdentifier("mobile_type_single", "id", pkg);
+            }
+            if (idMobileSignalContainer == -1) {
+                idMobileSignalContainer = res.getIdentifier("mobile_signal_container", "id", pkg);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Reverses Super Island avoidance priority between signal bars (mobile_signal_container)
+     * and standalone Big 5G/4G (mobile_type_single) inside right-side ModernStatusBarMobileView:
+     * when the island overlaps the signal bars and big 5G sits on the far side, hide big 5G first
+     * so mobile_group shrinks and signal bars stay visible beside the island.
+     * Mutates visibility only via postOutsideLayout to stay safe outside traversal passes.
+     */
+    private static void applyRightMobileIslandOrder(
+            LinearLayout rightContainer,
+            Class<?> modernMobileViewCls,
+            Method mGetInjector,
+            Field fInjIslandShowing,
+            Field fInjIslandInWidth
+    ) {
+        if (!islandHideBig5g || rightContainer == null || isLeftContainer(rightContainer)) return;
+        if (modernMobileViewCls == null || mGetInjector == null) return;
+        int count = rightContainer.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = rightContainer.getChildAt(i);
+            if (child == null || !modernMobileViewCls.isInstance(child)) continue;
+            ensureMobileResIds(child);
+            if (idMobileGroup <= 0 || idMobileTypeSingle <= 0 || idMobileSignalContainer <= 0) return;
+
+            View group = child.findViewById(idMobileGroup);
+            final View big5g = group != null ? group.findViewById(idMobileTypeSingle) : null;
+            View signal = group != null ? group.findViewById(idMobileSignalContainer) : null;
+            if (group == null || big5g == null || signal == null) continue;
+
+            boolean showing = false;
+            int islandInWidth = -1;
+            try {
+                Object inj = mGetInjector.invoke(child);
+                if (inj == null) continue;
+                showing = fInjIslandShowing != null
+                        ? fInjIslandShowing.getBoolean(inj)
+                        : Boolean.TRUE.equals(ReflectHook.getObjectFieldSilently(inj, "islandShowing"));
+                islandInWidth = fInjIslandInWidth != null
+                        ? fInjIslandInWidth.getInt(inj)
+                        : ReflectHook.getIntFieldSilently(inj, "islandInWidth", -1);
+            } catch (Throwable ignored) {
+                continue;
+            }
+
+            boolean hiddenByUs = HIDDEN_BIG5G_VIEWS.contains(big5g);
+            if (!showing) {
+                if (hiddenByUs && HIDDEN_BIG5G_VIEWS.remove(big5g)) {
+                    HIDDEN_BIG5G_WIDTHS.remove(big5g);
+                    postOutsideLayout(big5g, new Runnable() {
+                        @Override
+                        public void run() {
+                            if (big5g.getParent() != null && big5g.getVisibility() != View.VISIBLE) {
+                                big5g.setVisibility(View.VISIBLE);
+                                ReflectHook.logD("[island5g] restored big5g (island hidden)");
+                            }
+                        }
+                    }, MAX_LAYOUT_DEFERRALS);
+                }
+                continue;
+            }
+
+            boolean rtl = group.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+            if (hiddenByUs) {
+                Integer savedWObj = HIDDEN_BIG5G_WIDTHS.get(big5g);
+                int savedW = savedWObj != null && savedWObj > 0 ? savedWObj : dpToPx(group, 14);
+                int hysteresis = dpToPx(group, 4);
+                boolean canRestore = rtl
+                        ? (islandInWidth - savedW - hysteresis) >= signal.getRight()
+                        : (islandInWidth + savedW + hysteresis) <= signal.getLeft();
+                if (canRestore && HIDDEN_BIG5G_VIEWS.remove(big5g)) {
+                    HIDDEN_BIG5G_WIDTHS.remove(big5g);
+                    postOutsideLayout(big5g, new Runnable() {
+                        @Override
+                        public void run() {
+                            if (big5g.getParent() != null && big5g.getVisibility() != View.VISIBLE) {
+                                big5g.setVisibility(View.VISIBLE);
+                                ReflectHook.logD("[island5g] restored big5g (space cleared)");
+                            }
+                        }
+                    }, MAX_LAYOUT_DEFERRALS);
+                }
+                continue;
+            }
+
+            if (big5g.getVisibility() != View.VISIBLE || signal.getVisibility() == View.GONE) {
+                continue;
+            }
+            boolean signalCloserToIsland = rtl
+                    ? signal.getRight() > big5g.getRight()
+                    : signal.getLeft() < big5g.getLeft();
+            if (!signalCloserToIsland) {
+                continue;
+            }
+            boolean overlapsSignal = rtl
+                    ? islandInWidth < signal.getRight()
+                    : islandInWidth > signal.getLeft();
+            if (overlapsSignal) {
+                int w = big5g.getWidth();
+                if (w > 0) {
+                    HIDDEN_BIG5G_WIDTHS.put(big5g, w);
+                }
+                HIDDEN_BIG5G_VIEWS.add(big5g);
+                final int islandWLog = islandInWidth;
+                final int sigEdge = rtl ? signal.getRight() : signal.getLeft();
+                postOutsideLayout(big5g, new Runnable() {
+                    @Override
+                    public void run() {
+                        if (big5g.getParent() != null && big5g.getVisibility() == View.VISIBLE) {
+                            big5g.setVisibility(View.GONE);
+                            ReflectHook.logI("[island5g] hid big5g to keep signal visible"
+                                    + " islandInW=" + islandWLog + " sigEdge=" + sigEdge);
+                        }
+                    }
+                }, MAX_LAYOUT_DEFERRALS);
+            }
+        }
+    }
 
     private LeftIconsHook() {
     }
@@ -2073,15 +2261,20 @@ public final class LeftIconsHook {
         }
     }
 
-    @SuppressWarnings("unchecked")
     public static void install(final ClassLoader cl, final HashSet<String> leftIcons, boolean nativeMode) {
+        install(cl, leftIcons, nativeMode, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void install(final ClassLoader cl, final HashSet<String> leftIcons, boolean nativeMode, boolean hideBig5gMode) {
         if (cl == null || leftIcons == null || leftIcons.isEmpty()) return;
         nativeCompat = nativeMode;
+        islandHideBig5g = hideBig5gMode;
         synchronized (BLOCK_LIST_LOCK) {
             keyguardSnapshotTaken = false;
             RIGHT_BLOCK_LIST_REF.set(null);
         }
-        ReflectHook.logI("[init] native compat mode = " + nativeCompat);
+        ReflectHook.logI("[init] native compat mode = " + nativeCompat + ", islandHideBig5g = " + islandHideBig5g);
 
         final ArrayList<String> leftBlockList = new ArrayList<String>();
         final ArrayList<String> keyguardRightBlockList = new ArrayList<String>();
@@ -2111,6 +2304,11 @@ public final class LeftIconsHook {
                 "com.android.systemui.statusbar.phone.ui.DarkIconManager", cl);
         final Class<?> modernMobileViewCls = ReflectHook.findClassIfExists(
                 "com.android.systemui.statusbar.pipeline.mobile.ui.view.ModernStatusBarMobileView", cl);
+        final Class<?> modernMobileInjectorCls = ReflectHook.findClassIfExists(
+                "com.android.systemui.statusbar.pipeline.mobile.ui.view.ModernStatusBarMobileViewInjector", cl);
+        final Method mMobileGetInjector = ReflectHook.resolveMethod(modernMobileViewCls, "getInjector");
+        final Field fInjIslandShowing = ReflectHook.resolveField(modernMobileInjectorCls, "islandShowing");
+        final Field fInjIslandInWidth = ReflectHook.resolveField(modernMobileInjectorCls, "islandInWidth");
 
         final Field fIconSpacing = ReflectHook.resolveField(iconsContainerCls, "iconSpacing");
         final Field fBatteryChanged = ReflectHook.resolveField(iconsContainerCls, "batteryChanged");
@@ -2901,6 +3099,22 @@ public final class LeftIconsHook {
                                 ReflectHook.setBooleanFieldSilently(container, "batteryChanged", true);
                             }
                         }
+                    }
+
+                    @Override
+                    protected void after(HookParam param) {
+                        if (!islandHideBig5g) return;
+                        Object self = param.getThisObject();
+                        if (!(self instanceof LinearLayout)) return;
+                        LinearLayout container = (LinearLayout) self;
+                        if (isLeftContainer(container)) return;
+                        applyRightMobileIslandOrder(
+                                container,
+                                modernMobileViewCls,
+                                mMobileGetInjector,
+                                fInjIslandShowing,
+                                fInjIslandInWidth
+                        );
                     }
                 }
         );

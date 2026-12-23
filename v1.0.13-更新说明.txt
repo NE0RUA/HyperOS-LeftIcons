@@ -1,0 +1,27 @@
+HyperOS 状态栏图标左移 v1.0.13（versionCode 14）更新说明
+=====================================================
+
+一、问题修复（基于 System UI_17.03.260226.r.apk 反编译核对）
+
+1. 修复漫游（R）左移不生效（v1.0.12 根因）
+- 反编译核对确认：
+  * MobileIconsViewModel.createViewModel(int) 返回 Triple(MobileIconViewModel, ContextScope, MiuiMobileIconVMImpl)，第三项并非 MiuiCellularIconVM。
+  * MiuiMobileIconVMImpl 的 getMobileRoamVisible() / getSmallRoamVisible() 是 flatMapLatest 包装流，内部会调用被本模块 Hook 的 MiuiCellularIconVM getter；v1.0.12 未解包导致 origMobileRoamFlows.get(vmImpl) 恒为 null，回退后收集了自己返回的 falseFlow，左右两侧同时被屏蔽为 false。
+  * MiuiCellularIconVM.mobileRoamVisible / smallRoamVisible 是普通 Flow（非 StateFlow），且内部发射 Boolean。
+- v1.0.13 修复：
+  * 先通过 MiuiMobileIconVMImpl.getCellProvider() 解包真实 MiuiCellularIconVM，直接读取其原始未屏蔽字段 mobileRoamVisible / smallRoamVisible（必要时回退 orig*Maps 或 isRoaming）。
+  * 使用 isRoaming (ReadonlyStateFlow) 读取初始值；collectFlow 增加 JavaAdapterKt.collectFlow 兜底且仅在查找成功时缓存。
+  * 关键绑定与首次发射日志提升为 [roam] logI，便于真机直接确认状态。
+
+二、新增功能
+
+2. 右侧超级岛避让优先隐藏大 5G（默认开启，可切换）
+- 新增设置项「超级岛优先隐藏大 5G」（KEY_ISLAND_HIDE_BIG5G = "island_hide_big5g"，默认开启）。
+- 在右侧 MiuiStatusIconContainer.onLayout(after) 中读取 ModernStatusBarMobileViewInjector.islandShowing / islandInWidth，动态判断 mobile_signal_container 与 mobile_type_single 的实际左右顺序（兼容 LTR/RTL）。
+- 当超级岛触及信号条且大 5G 位于远离岛的一侧时，经 postOutsideLayout 延迟隐藏 mobile_type_single，使 mobile_group 收缩、信号条右移避开超级岛；超级岛收起或空间恢复后按 4dp 滞回间距自动恢复大 5G。
+- 仅恢复本模块主动隐藏的大 5G，不影响系统原本因 Wi-Fi / 无数据隐藏的状态。
+
+三、安装与验证说明
+- 使用与 v1.0.10 ~ v1.0.12 完全相同的发布签名证书（SHA-256: 9bb73f0d60803f21253de0cff1398f16b88f59ab8a18c74ba17d89e1a5705d90），从 v1.0.10 ~ v1.0.12 可直接覆盖安装；从 v1.0.9 及更早版本升级需先卸载旧版。
+- 覆盖安装后建议重启手机或在 LSPosed 中重启 com.android.systemui 使配置生效。
+- 真机验证项：漫游环境下右侧 R 标隐藏且左侧 R 标正常显示；右侧超级岛拉长触及信号条时大 5G 先消失、信号格保留，超级岛收回后大 5G 自动恢复。

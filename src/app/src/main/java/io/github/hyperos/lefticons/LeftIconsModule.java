@@ -19,7 +19,7 @@ public class LeftIconsModule extends XposedModule {
     public void onModuleLoaded(ModuleLoadedParam param) {
         ReflectHook.moduleInst = this;
         processName = param.getProcessName();
-        ReflectHook.logI("[init] module v1.0.12 loaded in process: " + processName);
+        ReflectHook.logI("[init] module v1.0.13 loaded in process: " + processName);
     }
 
     @Override
@@ -50,7 +50,12 @@ public class LeftIconsModule extends XposedModule {
         }
 
         try {
-            LeftIconsHook.install(param.getClassLoader(), leftSlots, Prefs.readNative(prefs));
+            LeftIconsHook.install(
+                    param.getClassLoader(),
+                    leftSlots,
+                    Prefs.readNative(prefs),
+                    Prefs.readIslandHideBig5g(prefs)
+            );
         } catch (Throwable t) {
             ReflectHook.logE("[init] LeftIconsHook.install failed", t);
         }

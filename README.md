@@ -2,7 +2,7 @@
 
 面向小米 HyperOS 4（Android 17）的 LSPosed 模块（基于 `libxposed` API 101），将系统状态栏右侧的系统图标（如静音/震动、定位、勿扰等）移动到状态栏左侧紧邻时钟横向并排显示，完整保留原生 Folme 动画与超级岛自动避让。
 
-- **当前版本**：`v1.0.12`（`versionCode 13`）
+- **当前版本**：`v1.0.13`（`versionCode 14`）
 - **模块包名**：`io.github.hyperos.lefticons`（独立包名，可与 Pengeek 等模块共存）
 - **唯一作用域**：`com.android.systemui`（系统界面）
 - **实测环境**：小米 15 · HyperOS 4.0.4.0 · Android 17 · SukiSU 40994-5 · LSPosed 2.2.2
@@ -48,8 +48,8 @@
 
 ## 安装与使用
 
-1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.12.apk` 并安装。
-   - **注意**：`v1.0.10` 起更换了发布签名证书，从 `v1.0.9` 及更早版本升级需先卸载旧版；`v1.0.10` / `v1.0.11` 可直接覆盖安装 `v1.0.12`。
+1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.13.apk` 并安装。
+   - **注意**：`v1.0.10` 起更换了发布签名证书，从 `v1.0.9` 及更早版本升级需先卸载旧版；`v1.0.10` ~ `v1.0.12` 可直接覆盖安装 `v1.0.13`。
 2. 在 **LSPosed 管理器**中启用本模块，作用域**仅勾选 `系统界面 (com.android.systemui)`**。
 3. 如设备同时安装有 **Pengeek**，请先在 Pengeek 中关闭「系统图标移到左侧显示」及相关左移图标选项，避免冲突。
 4. 打开「状态栏图标左移」App 勾选需要左移的图标后，在 LSPosed 中重启 `com.android.systemui` 即可生效。
@@ -111,7 +111,12 @@ cd src
 
 ---
 
-## 最近更新（v1.0.12）
+## 最近更新（v1.0.13）
+
+- **修复漫游（`R`）左移不生效**（基于 `System UI_17.03.260226.r.apk` 字节码核对）：`MobileIconsViewModel.createViewModel(int)` 返回的 `Triple.getThird()` 为 `MiuiMobileIconVMImpl`，现先经 `getCellProvider()` 解包 `MiuiCellularIconVM` 并直接读取其原始 `mobileRoamVisible` / `smallRoamVisible` 字段，避免自屏蔽为 `false`；同时为 `collectFlow` 增加 `JavaAdapterKt.collectFlow` 兜底与 `logI` 诊断日志。
+- **右侧超级岛优先隐藏大 5G**：新增「超级岛优先隐藏大 5G」开关（`island_hide_big5g`，默认开启）。在右侧 `MiuiStatusIconContainer.onLayout` 中检测 `ModernStatusBarMobileViewInjector.islandInWidth`，当超级岛触及信号条（`mobile_signal_container`）且大 5G（`mobile_type_single`）位于远离岛的一侧时，延迟隐藏大 5G 以腾出宽度保留信号指示器，并在岛收起后按滞回间距自动恢复。
+
+### v1.0.12
 
 - **新增漫游（R）图标左移**：由于 HyperOS 4 的 `config_statusBarIcons` 中无独立 `roaming` 槽位，改为 Hook `MiuiCellularIconVM.getMobileRoamVisible()` / `getSmallRoamVisible()` 隐藏右侧漫游标识，并通过 `MobileIconsViewModel.createViewModel` 与 `JavaAdapter.alwaysCollectFlow` 订阅漫游状态，在左侧相邻挂载受 `DarkIconDispatcher` 着色的独立 `leftRoamingIcon`（默认开启）。
 
