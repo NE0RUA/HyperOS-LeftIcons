@@ -17,6 +17,8 @@ public final class Prefs {
     // animation wiring always stays on). New key so the old saved "true" doesn't carry over.
     public static final String KEY_NATIVE = "native_compat_v2";
     public static final String KEY_PREFIX_SLOT = "slot_";
+    /** Virtual slot (not in config_statusBarIcons): splits roaming R indicator out of mobile signal. */
+    public static final String SLOT_ROAMING = "roaming";
 
     public static final class SlotItem {
         public final String slot;
@@ -46,7 +48,8 @@ public final class Prefs {
             new SlotItem("nfc", "NFC", "slot: nfc", false),
             new SlotItem("headset", "耳机", "slot: headset", false),
             new SlotItem("vpn", "VPN", "slot: vpn", false),
-            new SlotItem("hotspot", "个人热点", "slot: hotspot（默认开启）", true)
+            new SlotItem("hotspot", "个人热点", "slot: hotspot（默认开启）", true),
+            new SlotItem(SLOT_ROAMING, "漫游（R）", "拆分信号格内的漫游标识到左侧（默认开启）", true)
     };
 
     private Prefs() {

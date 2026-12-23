@@ -1,0 +1,17 @@
+HyperOS 状态栏图标左移 v1.0.12（versionCode 13）更新说明
+=====================================================
+
+一、新增功能
+- 新增「漫游（R）」（`roaming`，默认开启）左移开关：
+  * HyperOS 4 的 `config_statusBarIcons` 中不存在独立的 `roaming` 槽位，漫游「R」标内嵌在蜂窝信号图标 `mobile` 中。
+  * 实现方式：Hook `MiuiCellularIconVM.getMobileRoamVisible()` / `getSmallRoamVisible()`，在开启时使用宿主 ClassLoader 的 `ReadonlyStateFlow(false)` 隐藏右侧漫游标识；同时经 `MobileIconsViewModel.createViewModel` 与 `JavaAdapter.alwaysCollectFlow` 监听各 SIM 原始漫游状态流（含 `MobileUiAdapter.start` 的 `subscriptionIdsFlow` 移除清理），在 `leftIconsContainer` 右侧相邻位置挂载独立的 `leftRoamingIcon`（几何矢量 `R`，按 `TRIM_GUARD_PX` 光学间距对齐，经 `DarkIconDispatcher` 自动适配深浅色，并随控制中心/端侧显隐同步）。
+  * 右侧蜂窝信号格保持原位不变；如需恢复右侧显示漫游「R」标，在模块设置页关闭「漫游（R）」并重启 `com.android.systemui` 即可。
+- 同步将设置页标题版本号更新为 v1.0.12，并更新默认开启项说明。
+
+二、保留变更
+- 完整保留 v1.0.10 / v1.0.11 的全部线程安全加固、布局遍历延迟保护、`shouldNormalizeChild`、`STATUS_BAR_GEN` 锁修复及 `hotspot` 槽位。
+
+三、安装与验证说明
+- 使用与 v1.0.10 / v1.0.11 一致的发布签名证书（从 v1.0.10 / v1.0.11 升级可直接覆盖安装；从 v1.0.9 及更早版本升级需先卸载旧版）。
+- 覆盖安装后建议重启手机或在 LSPosed 中重启 `com.android.systemui` 使配置生效。
+- 真机待验证项：漫游环境下右侧 `R` 标是否完全隐藏、左侧 `R` 标显示/消失与深浅色着色、与静音/勿扰/GPS/热点的间距对齐，以及双卡/切换飞行模式/拔插卡时的状态同步（可开启「输出调试日志」查看 `[roam]` 标签确认 Hook 状态）。

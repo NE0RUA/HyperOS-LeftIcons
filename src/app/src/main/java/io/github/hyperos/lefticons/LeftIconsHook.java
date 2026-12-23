@@ -4,7 +4,12 @@ import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.graphics.drawable.AnimationDrawable;
 import android.graphics.drawable.BitmapDrawable;
@@ -23,12 +28,19 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -37,6 +49,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.Consumer;
 
 import io.github.hyperos.lefticons.ReflectHook.HookParam;
 import io.github.hyperos.lefticons.ReflectHook.MethodHook;
@@ -56,10 +69,13 @@ import io.github.hyperos.lefticons.ReflectHook.MethodHook;
  *    OpticalTrimDrawable deferred safely outside measure/layout (main-thread, re-entrancy &
  *    blocked-slot guarded, zero padding-resolution recursion) with cached reflection handles
  *    and O(1) fast rejection.
+ * 5. Optional roaming (R) split-out from MiuiCellularIconVM (getMobileRoamVisible /
+ *    getSmallRoamVisible) into a sibling leftRoamingIcon view tinted via DarkIconDispatcher.
  */
 public final class LeftIconsHook {
 
     private static final String LEFT_ICONS_TAG = "leftIconsContainer";
+    private static final String LEFT_ROAMING_TAG = "leftRoamingIcon";
 
     /** Target visual edge-to-edge gap (~4.0 dp -> 13 px nominal / ~15 px visual, matching Clock ↔ Mute Bell and Signal ↔ 4G). */
     private static final float TARGET_VISUAL_GAP_DP = 4.0f;
@@ -244,6 +260,10 @@ public final class LeftIconsHook {
         final Object iconController;
         final Object injector;
         final Object animatorController;
+        volatile ImageView roamingView;
+        volatile Object darkDispatcher;
+        volatile Object darkReceiver;
+        volatile boolean endSideHidden;
 
         LeftIconsHolder(LinearLayout iconContainer, Object darkIconManager, Object iconController, Object injector, Object animatorController) {
             this.iconContainer = iconContainer;
@@ -253,6 +273,697 @@ public final class LeftIconsHook {
             this.animatorController = animatorController;
         }
     }
+
+    /**
+     * Font-independent crisp geometric "R" roaming glyph sized to match HyperOS 4 status bar
+     * icons with exact TRIM_GUARD_PX horizontal guard on each side for uniform optical spacing.
+     */
+    private static final class RoamingGlyphDrawable extends Drawable {
+        private static final float STROKE_W = 1.85f;
+        private static final float BBOX_LEFT = 0.875f;
+        private static final float BBOX_TOP = 1.075f;
+        private static final float BBOX_W = 8.75f;
+        private static final float BBOX_H = 11.85f;
+
+        private final int intrinsicW;
+        private final int intrinsicH;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path glyphPath = new Path();
+        private final Path drawPath = new Path();
+
+        RoamingGlyphDrawable(int intrinsicW, int intrinsicH) {
+            this.intrinsicW = Math.max(4, intrinsicW);
+            this.intrinsicH = Math.max(6, intrinsicH);
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+
+            // Normalized uppercase geometric R matching HyperOS signal badges
+            glyphPath.moveTo(1.8f, 12.0f);
+            glyphPath.lineTo(1.8f, 2.0f);
+            glyphPath.lineTo(5.6f, 2.0f);
+            glyphPath.cubicTo(9.0f, 2.0f, 9.0f, 7.1f, 5.6f, 7.1f);
+            glyphPath.lineTo(1.8f, 7.1f);
+            glyphPath.moveTo(5.0f, 7.1f);
+            glyphPath.lineTo(8.7f, 12.0f);
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return intrinsicW;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return intrinsicH;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            int bw = b.width();
+            int bh = b.height();
+            if (bw <= TRIM_GUARD_PX * 2 || bh <= 2) return;
+            float availW = Math.max(1f, bw - TRIM_GUARD_PX * 2f);
+            float scale = Math.min(availW / BBOX_W, (float) bh / BBOX_H);
+            float drawW = BBOX_W * scale;
+            float drawH = BBOX_H * scale;
+            float dx = b.left + (bw - drawW) * 0.5f - BBOX_LEFT * scale;
+            float dy = b.top + (bh - drawH) * 0.5f - BBOX_TOP * scale;
+
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            m.setScale(scale, scale);
+            m.postTranslate(dx, dy);
+            drawPath.set(glyphPath);
+            drawPath.transform(m);
+
+            paint.setStrokeWidth(Math.max(1f, STROKE_W * scale));
+            canvas.drawPath(drawPath, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+            invalidateSelf();
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    /**
+     * Splits HyperOS 4's embedded roaming (R) indicator out of MiuiCellularIconVM
+     * (getMobileRoamVisible / getSmallRoamVisible) and mirrors active roaming state into
+     * a sibling leftRoamingIcon ImageView inside leftContainer.
+     */
+    private static final class RoamingLeftController {
+        private static final String VM_CLASS =
+                "com.android.systemui.statusbar.pipeline.mobile.ui.viewmodel.MiuiCellularIconVM";
+        private static final String ICONS_VM_CLASS =
+                "com.android.systemui.statusbar.pipeline.mobile.ui.viewmodel.MobileIconsViewModel";
+        private static final String ADAPTER_CLASS =
+                "com.android.systemui.statusbar.pipeline.mobile.ui.MobileUiAdapter";
+        private static final String JAVA_ADAPTER_CLASS =
+                "com.android.systemui.util.kotlin.JavaAdapter";
+
+        private final ClassLoader cl;
+        private final Map<View, LeftIconsHolder> holderMap;
+        private final Class<?> statusBarIconViewCls;
+        private final Field fIconViewBlocked;
+        private final Method mIsIconBlocked;
+
+        private final Map<Object, Object> origMobileRoamFlows =
+                Collections.synchronizedMap(new WeakHashMap<Object, Object>());
+        private final Map<Object, Object> origSmallRoamFlows =
+                Collections.synchronizedMap(new WeakHashMap<Object, Object>());
+        private final HashMap<Integer, RoamSubState> subStates = new HashMap<Integer, RoamSubState>();
+
+        private volatile Object falseFlow;
+        private volatile boolean roamingActive = false;
+        private volatile boolean loggedTypeMismatch = false;
+        private Method cachedCollectMethod;
+        private boolean collectLookupDone = false;
+        private Method cachedExtGetTint;
+        private boolean extTintLookupDone = false;
+        private Object subIdsJob;
+
+        private static final class RoamSubState {
+            final int gen;
+            boolean hasVmFlow;
+            boolean mobileRoam;
+            boolean smallRoam;
+            boolean fallbackRoam;
+            final ArrayList<Object> jobs = new ArrayList<Object>();
+
+            RoamSubState(int gen) {
+                this.gen = gen;
+            }
+
+            boolean isRoaming() {
+                return hasVmFlow ? (mobileRoam || smallRoam) : fallbackRoam;
+            }
+        }
+
+        private final AtomicInteger nextSubGen = new AtomicInteger(1);
+
+        RoamingLeftController(
+                ClassLoader cl,
+                Map<View, LeftIconsHolder> holderMap,
+                Class<?> statusBarIconViewCls,
+                Field fIconViewBlocked,
+                Method mIsIconBlocked
+        ) {
+            this.cl = cl;
+            this.holderMap = holderMap;
+            this.statusBarIconViewCls = statusBarIconViewCls;
+            this.fIconViewBlocked = fIconViewBlocked;
+            this.mIsIconBlocked = mIsIconBlocked;
+        }
+
+        void install() {
+            falseFlow = createHostFalseFlow(cl);
+            if (falseFlow == null) {
+                ReflectHook.logE("[roam] failed to create host false StateFlow; right-side R will remain visible", null);
+            } else {
+                ReflectHook.logI("[roam] host falseFlow created: " + falseFlow.getClass().getName());
+            }
+
+            Class<?> vmCls = ReflectHook.findClassIfExists(VM_CLASS, cl);
+            if (vmCls == null) {
+                ReflectHook.logE("[roam] MiuiCellularIconVM not found", null);
+            } else {
+                boolean hookedMobile = hookRoamGetter(vmCls, "getMobileRoamVisible", origMobileRoamFlows);
+                boolean hookedSmall = hookRoamGetter(vmCls, "getSmallRoamVisible", origSmallRoamFlows);
+                ReflectHook.logI("[roam] hooked MiuiCellularIconVM getters: mobile=" + hookedMobile + " small=" + hookedSmall);
+            }
+
+            boolean hookedCreate = ReflectHook.hookAllMethodsSilently(ICONS_VM_CLASS, cl, "createViewModel", new MethodHook() {
+                @Override
+                protected void after(HookParam param) {
+                    Object[] args = param.getArgs();
+                    if (args == null || args.length != 1 || !(args[0] instanceof Number)) return;
+                    final Object triple = param.getResult();
+                    if (triple == null) return;
+                    final int subId = ((Number) args[0]).intValue();
+                    MAIN_HANDLER.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                registerSubscription(subId, triple);
+                            } catch (Throwable t) {
+                                ReflectHook.logE("[roam] registerSubscription failed subId=" + subId, t);
+                            }
+                        }
+                    });
+                }
+            });
+            boolean hookedAdapter = ReflectHook.hookMethodSilently(ADAPTER_CLASS, cl, "start", new MethodHook() {
+                @Override
+                protected void after(HookParam param) {
+                    final Object adapter = param.getThisObject();
+                    if (adapter == null) return;
+                    MAIN_HANDLER.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                observeSubscriptionIds(adapter);
+                            } catch (Throwable t) {
+                                ReflectHook.logE("[roam] observeSubscriptionIds failed", t);
+                            }
+                        }
+                    });
+                }
+            });
+            ReflectHook.logI("[roam] hooked createViewModel=" + hookedCreate + " adapterStart=" + hookedAdapter);
+        }
+
+        private boolean hookRoamGetter(Class<?> vmCls, final String name, final Map<Object, Object> origMap) {
+            return ReflectHook.hookMethodSilently(vmCls, name, new MethodHook() {
+                @Override
+                protected void after(HookParam param) {
+                    Object target = param.getThisObject();
+                    Object orig = param.getResult();
+                    if (target == null || orig == null) return;
+                    Object mask = falseFlow;
+                    if (orig != mask) {
+                        origMap.put(target, orig);
+                    }
+                    if (mask == null) return;
+                    Method m = (Method) param.getMember();
+                    if (m.getReturnType().isInstance(mask)) {
+                        param.setResult(mask);
+                    } else if (!loggedTypeMismatch) {
+                        loggedTypeMismatch = true;
+                        ReflectHook.logE("[roam] getter return type mismatch on " + name
+                                + ": want=" + m.getReturnType().getName()
+                                + " got=" + mask.getClass().getName(), null);
+                    }
+                }
+            });
+        }
+
+        private static Object createHostFalseFlow(ClassLoader loader) {
+            try {
+                Class<?> stateFlowKt = ReflectHook.findClassIfExists("kotlinx.coroutines.flow.StateFlowKt", loader);
+                if (stateFlowKt == null) return null;
+                Method factory = ReflectHook.resolveMethod(stateFlowKt, "MutableStateFlow", Object.class);
+                if (factory == null) return null;
+                Object mutable = factory.invoke(null, Boolean.FALSE);
+                if (mutable == null) return null;
+                Class<?> readonlyCls = ReflectHook.findClassIfExists("kotlinx.coroutines.flow.ReadonlyStateFlow", loader);
+                Class<?> stateFlowCls = ReflectHook.findClassIfExists("kotlinx.coroutines.flow.StateFlow", loader);
+                if (readonlyCls != null && stateFlowCls != null) {
+                    try {
+                        Constructor<?> ctor = readonlyCls.getConstructor(stateFlowCls);
+                        return ctor.newInstance(mutable);
+                    } catch (Throwable ignored) {
+                        return mutable;
+                    }
+                }
+                return mutable;
+            } catch (Throwable t) {
+                ReflectHook.logE("[roam] createHostFalseFlow failed", t);
+                return null;
+            }
+        }
+
+        private void registerSubscription(final int subId, Object triple) {
+            Object scope = ReflectHook.callMethodQuietly(triple, "getSecond");
+            Object miuiVm = ReflectHook.callMethodQuietly(triple, "getThird");
+            if (scope == null || miuiVm == null) return;
+
+            Object mobileFlow = origMobileRoamFlows.get(miuiVm);
+            if (mobileFlow == null) {
+                // Trigger after-hook once so the real host flow is captured into origMobileRoamFlows.
+                Object res = ReflectHook.callMethodQuietly(miuiVm, "getMobileRoamVisible");
+                mobileFlow = origMobileRoamFlows.get(miuiVm);
+                if (mobileFlow == null && res != null && res != falseFlow) {
+                    mobileFlow = res;
+                }
+            }
+            Object smallFlow = origSmallRoamFlows.get(miuiVm);
+            if (smallFlow == null) {
+                Object res = ReflectHook.callMethodQuietly(miuiVm, "getSmallRoamVisible");
+                smallFlow = origSmallRoamFlows.get(miuiVm);
+                if (smallFlow == null && res != null && res != falseFlow) {
+                    smallFlow = res;
+                }
+            }
+
+            RoamSubState prev = subStates.remove(subId);
+            if (prev != null) {
+                cancelJobs(prev.jobs);
+            }
+            final RoamSubState state = new RoamSubState(nextSubGen.getAndIncrement());
+            subStates.put(subId, state);
+
+            if (mobileFlow != null || smallFlow != null) {
+                state.hasVmFlow = true;
+                if (mobileFlow != null) {
+                    state.mobileRoam = readBooleanFlowValue(mobileFlow);
+                    Object job = collectFlow(scope, mobileFlow, new Consumer<Object>() {
+                        @Override
+                        public void accept(final Object value) {
+                            updateSubFlag(subId, state, 0, extractBoolean(value));
+                        }
+                    });
+                    if (job != null) state.jobs.add(job);
+                }
+                if (smallFlow != null) {
+                    state.smallRoam = readBooleanFlowValue(smallFlow);
+                    Object job = collectFlow(scope, smallFlow, new Consumer<Object>() {
+                        @Override
+                        public void accept(final Object value) {
+                            updateSubFlag(subId, state, 1, extractBoolean(value));
+                        }
+                    });
+                    if (job != null) state.jobs.add(job);
+                }
+            } else {
+                Object originInteractor = ReflectHook.callMethodQuietly(miuiVm, "getOriginIconInteractor");
+                Object fallbackFlow = originInteractor != null
+                        ? ReflectHook.callMethodQuietly(originInteractor, "isRoaming")
+                        : null;
+                if (fallbackFlow == null) {
+                    ReflectHook.logI("[roam] no roaming flow found for subId=" + subId);
+                    recomputeAndSync();
+                    return;
+                }
+                state.fallbackRoam = readBooleanFlowValue(fallbackFlow);
+                Object job = collectFlow(scope, fallbackFlow, new Consumer<Object>() {
+                    @Override
+                    public void accept(final Object value) {
+                        updateSubFlag(subId, state, 2, extractBoolean(value));
+                    }
+                });
+                if (job != null) state.jobs.add(job);
+            }
+            ReflectHook.logD("[roam] bound subId=" + subId + " hasVmFlow=" + state.hasVmFlow
+                    + " initial=" + state.isRoaming() + " jobs=" + state.jobs.size());
+            recomputeAndSync();
+        }
+
+        private void observeSubscriptionIds(Object adapter) {
+            Object scope = ReflectHook.getObjectFieldSilently(adapter, "scope");
+            Object iconsObj = ReflectHook.getObjectFieldSilently(adapter, "mobileIconsViewModel");
+            if (iconsObj != null && ReflectHook.getObjectFieldSilently(iconsObj, "subscriptionIdsFlow") == null) {
+                Object unwrapped = ReflectHook.callMethodQuietly(iconsObj, "get");
+                if (unwrapped != null) {
+                    iconsObj = unwrapped;
+                }
+            }
+            Object subIdsFlow = iconsObj != null ? ReflectHook.getObjectFieldSilently(iconsObj, "subscriptionIdsFlow") : null;
+            if (scope == null || subIdsFlow == null) return;
+            if (subIdsJob != null) {
+                cancelJob(subIdsJob);
+                subIdsJob = null;
+            }
+            subIdsJob = collectFlow(scope, subIdsFlow, new Consumer<Object>() {
+                @Override
+                public void accept(final Object value) {
+                    if (!(value instanceof Collection)) return;
+                    final HashSet<Integer> active = new HashSet<Integer>();
+                    for (Object item : (Collection<?>) value) {
+                        if (item instanceof Number) {
+                            active.add(((Number) item).intValue());
+                        }
+                    }
+                    Runnable prune = new Runnable() {
+                        @Override
+                        public void run() {
+                            boolean removed = false;
+                            Iterator<Map.Entry<Integer, RoamSubState>> it = subStates.entrySet().iterator();
+                            while (it.hasNext()) {
+                                Map.Entry<Integer, RoamSubState> e = it.next();
+                                if (!active.contains(e.getKey())) {
+                                    cancelJobs(e.getValue().jobs);
+                                    it.remove();
+                                    removed = true;
+                                }
+                            }
+                            if (removed) {
+                                recomputeAndSync();
+                            }
+                        }
+                    };
+                    if (isMainThread()) {
+                        prune.run();
+                    } else {
+                        MAIN_HANDLER.post(prune);
+                    }
+                }
+            });
+        }
+
+        private void updateSubFlag(final int subId, final RoamSubState expected, final int kind, final boolean value) {
+            Runnable apply = new Runnable() {
+                @Override
+                public void run() {
+                    RoamSubState cur = subStates.get(subId);
+                    if (cur != expected || cur.gen != expected.gen) return;
+                    boolean changed = false;
+                    if (kind == 0 && cur.mobileRoam != value) {
+                        cur.mobileRoam = value;
+                        changed = true;
+                    } else if (kind == 1 && cur.smallRoam != value) {
+                        cur.smallRoam = value;
+                        changed = true;
+                    } else if (kind == 2 && cur.fallbackRoam != value) {
+                        cur.fallbackRoam = value;
+                        changed = true;
+                    }
+                    if (changed) {
+                        recomputeAndSync();
+                    }
+                }
+            };
+            if (isMainThread()) {
+                apply.run();
+            } else {
+                MAIN_HANDLER.post(apply);
+            }
+        }
+
+        private void recomputeAndSync() {
+            boolean any = false;
+            for (RoamSubState s : subStates.values()) {
+                if (s != null && s.isRoaming()) {
+                    any = true;
+                    break;
+                }
+            }
+            if (roamingActive != any) {
+                roamingActive = any;
+                ReflectHook.logI("[roam] active -> " + any);
+            }
+            syncAllRoamingViews();
+        }
+
+        void syncAllRoamingViews() {
+            final ArrayList<LeftIconsHolder> holders;
+            synchronized (holderMap) {
+                holders = new ArrayList<LeftIconsHolder>(holderMap.values());
+            }
+            for (LeftIconsHolder h : holders) {
+                syncRoamingView(h);
+            }
+        }
+
+        void syncRoamingView(final LeftIconsHolder holder) {
+            if (holder == null || holder.roamingView == null) return;
+            final ImageView rv = holder.roamingView;
+            Runnable apply = new Runnable() {
+                @Override
+                public void run() {
+                    if (rv.getParent() == null) return;
+                    int wantVis = !roamingActive
+                            ? View.GONE
+                            : (holder.endSideHidden ? View.INVISIBLE : View.VISIBLE);
+                    if (rv.getVisibility() != wantVis) {
+                        rv.setVisibility(wantVis);
+                    }
+                    if (wantVis == View.VISIBLE) {
+                        syncRoamingStartPadding(rv, holder.iconContainer);
+                    }
+                }
+            };
+            if (!isMainThread() || isInLayoutHierarchy(rv) || isInLayoutHierarchy(holder.iconContainer)) {
+                postOutsideLayout(rv, apply, MAX_LAYOUT_DEFERRALS);
+            } else {
+                apply.run();
+            }
+        }
+
+        void syncRoamingStartPadding(ImageView rv, LinearLayout iconContainer) {
+            if (rv == null || iconContainer == null) return;
+            int wantPad = hasVisibleLeftIcon(iconContainer, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked)
+                    ? Math.max(0, dpToPxF(rv, TARGET_VISUAL_GAP_DP) - TRIM_GUARD_PX * 2)
+                    : 0;
+            if (rv.getPaddingStart() != wantPad || rv.getPaddingEnd() != 0
+                    || rv.getPaddingTop() != 0 || rv.getPaddingBottom() != 0) {
+                rv.setPaddingRelative(wantPad, 0, 0, 0);
+            }
+        }
+
+        Object attachDarkReceiver(Object dispatcher, final ImageView roamingView) {
+            if (dispatcher == null || roamingView == null) return null;
+            try {
+                Class<?> receiverCls = ReflectHook.findClassIfExists(
+                        "com.android.systemui.plugins.DarkIconDispatcher$DarkReceiver", cl);
+                if (receiverCls == null) return null;
+                Object proxy = Proxy.newProxyInstance(
+                        cl,
+                        new Class<?>[]{receiverCls},
+                        new InvocationHandler() {
+                            @Override
+                            public Object invoke(Object p, Method method, Object[] args) {
+                                String name = method.getName();
+                                if ("equals".equals(name)) {
+                                    return args != null && args.length == 1 && p == args[0];
+                                }
+                                if ("hashCode".equals(name)) {
+                                    return System.identityHashCode(p);
+                                }
+                                if ("toString".equals(name)) {
+                                    return "LeftRoamingDarkReceiver";
+                                }
+                                if ("onDarkChanged".equals(name) && args != null && args.length >= 3
+                                        && args[2] instanceof Number) {
+                                    Collection<?> areas = args[0] instanceof Collection ? (Collection<?>) args[0] : null;
+                                    int baseTint = ((Number) args[2]).intValue();
+                                    applyTint(roamingView, areas, baseTint);
+                                } else if ("onDarkChangedWithContrast".equals(name) && args != null && args.length >= 2
+                                        && args[1] instanceof Number) {
+                                    Collection<?> areas = args[0] instanceof Collection ? (Collection<?>) args[0] : null;
+                                    int baseTint = ((Number) args[1]).intValue();
+                                    applyTint(roamingView, areas, baseTint);
+                                }
+                                return null;
+                            }
+                        }
+                );
+                Method addM = ReflectHook.resolveMethod(dispatcher.getClass(), "addDarkReceiver", receiverCls);
+                if (addM != null) {
+                    addM.invoke(dispatcher, proxy);
+                    return proxy;
+                }
+            } catch (Throwable t) {
+                ReflectHook.logE("[roam] attachDarkReceiver failed", t);
+            }
+            return null;
+        }
+
+        void detachDarkReceiver(Object dispatcher, Object receiver) {
+            if (dispatcher == null || receiver == null) return;
+            try {
+                Class<?> receiverCls = ReflectHook.findClassIfExists(
+                        "com.android.systemui.plugins.DarkIconDispatcher$DarkReceiver", cl);
+                if (receiverCls == null) return;
+                Method removeM = ReflectHook.resolveMethod(dispatcher.getClass(), "removeDarkReceiver", receiverCls);
+                if (removeM != null) {
+                    removeM.invoke(dispatcher, receiver);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private void applyTint(final ImageView roamingView, final Collection<?> areas, final int baseTint) {
+            Runnable apply = new Runnable() {
+                @Override
+                public void run() {
+                    int tint = resolveTint(roamingView, areas, baseTint);
+                    roamingView.setColorFilter(tint, PorterDuff.Mode.SRC_IN);
+                }
+            };
+            if (isMainThread()) {
+                apply.run();
+            } else {
+                MAIN_HANDLER.post(apply);
+            }
+        }
+
+        private int resolveTint(View view, Collection<?> areas, int baseTint) {
+            if (areas == null || view == null) return baseTint;
+            if (!extTintLookupDone) {
+                extTintLookupDone = true;
+                Class<?> extCls = ReflectHook.findClassIfExists("com.android.systemui.statusbar.DarkIconDispatcherExt", cl);
+                if (extCls != null) {
+                    for (Method m : extCls.getMethods()) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        if (Modifier.isStatic(m.getModifiers())
+                                && "getTint".equals(m.getName())
+                                && pts.length == 3
+                                && pts[1].isAssignableFrom(view.getClass())
+                                && pts[2] == int.class) {
+                            m.setAccessible(true);
+                            cachedExtGetTint = m;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (cachedExtGetTint != null) {
+                try {
+                    Object res = cachedExtGetTint.invoke(null, areas, view, baseTint);
+                    if (res instanceof Number) {
+                        return ((Number) res).intValue();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return baseTint;
+        }
+
+        private Object collectFlow(Object scope, Object flow, Consumer<Object> consumer) {
+            Method m = resolveCollectMethod(scope, flow);
+            if (m == null) return null;
+            try {
+                return m.invoke(null, scope, flow, consumer);
+            } catch (Throwable t) {
+                ReflectHook.logE("[roam] JavaAdapter.alwaysCollectFlow failed", t);
+                return null;
+            }
+        }
+
+        private Method resolveCollectMethod(Object scope, Object flow) {
+            if (collectLookupDone) return cachedCollectMethod;
+            collectLookupDone = true;
+            Class<?> adapterCls = ReflectHook.findClassIfExists(JAVA_ADAPTER_CLASS, cl);
+            if (adapterCls == null) {
+                ReflectHook.logE("[roam] JavaAdapter not found", null);
+                return null;
+            }
+            for (Method m : adapterCls.getMethods()) {
+                Class<?>[] pts = m.getParameterTypes();
+                if (Modifier.isStatic(m.getModifiers())
+                        && "alwaysCollectFlow".equals(m.getName())
+                        && pts.length == 3
+                        && pts[0].isAssignableFrom(scope.getClass())
+                        && pts[1].isAssignableFrom(flow.getClass())
+                        && pts[2] == Consumer.class
+                        && m.getReturnType() != void.class) {
+                    m.setAccessible(true);
+                    cachedCollectMethod = m;
+                    break;
+                }
+            }
+            if (cachedCollectMethod == null) {
+                ReflectHook.logE("[roam] JavaAdapter.alwaysCollectFlow(scope, flow, Consumer) not found", null);
+            }
+            return cachedCollectMethod;
+        }
+
+        private static boolean readBooleanFlowValue(Object flow) {
+            return extractBoolean(ReflectHook.callMethodQuietly(flow, "getValue"));
+        }
+
+        private static boolean extractBoolean(Object value) {
+            if (value instanceof Boolean) return (Boolean) value;
+            if (value != null && "kotlin.Pair".equals(value.getClass().getName())) {
+                Object first = ReflectHook.callMethodQuietly(value, "getFirst");
+                if (first instanceof Boolean) return (Boolean) first;
+            }
+            return false;
+        }
+
+        private static void cancelJobs(List<Object> jobs) {
+            for (Object job : jobs) {
+                cancelJob(job);
+            }
+            jobs.clear();
+        }
+
+        private static void cancelJob(Object job) {
+            if (job == null) return;
+            try {
+                for (Method m : job.getClass().getMethods()) {
+                    if (!"cancel".equals(m.getName())) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 0) {
+                        m.setAccessible(true);
+                        m.invoke(job);
+                        return;
+                    } else if (pts.length == 1) {
+                        m.setAccessible(true);
+                        m.invoke(job, new Object[]{null});
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static boolean hasVisibleLeftIcon(
+            LinearLayout iconContainer,
+            Class<?> statusBarIconViewCls,
+            Field fIconViewBlocked,
+            Method mIsIconBlocked
+    ) {
+        if (iconContainer == null) return false;
+        int count = iconContainer.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View ch = iconContainer.getChildAt(i);
+            if (ch == null || ch.getVisibility() != View.VISIBLE) continue;
+            if (statusBarIconViewCls != null && !statusBarIconViewCls.isInstance(ch)) continue;
+            if (!isChildBlocked(ch, fIconViewBlocked, mIsIconBlocked)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static volatile RoamingLeftController activeRoamingController;
 
     private LeftIconsHook() {
     }
@@ -819,6 +1530,9 @@ public final class LeftIconsHook {
             leftBlockList.clear();
 
             for (String slotName : allSlotNames) {
+                if (Prefs.SLOT_ROAMING.equals(slotName)) {
+                    continue;
+                }
                 if (leftIcons.contains(slotName)) {
                     if (rightBlockList != null && !rightBlockList.contains(slotName)) {
                         rightBlockList.add(slotName);
@@ -849,7 +1563,11 @@ public final class LeftIconsHook {
     }
 
     /** Mirrors pengeek's hide/show sync: skip while control panel expands, else toggle visibility. */
-    private static void syncLeftContainerVisibility(final Object injector, final int visibility) {
+    private static void syncLeftContainerVisibility(
+            final Object injector,
+            final int visibility,
+            final Map<View, LeftIconsHolder> holderMap
+    ) {
         if (injector == null) return;
         Object expanding = ReflectHook.getObjectFieldSilently(injector, "mControlPanelExpand");
         if (Boolean.TRUE.equals(expanding)) return;
@@ -865,6 +1583,15 @@ public final class LeftIconsHook {
                 if (container != null && container.getVisibility() != visibility) {
                     container.setVisibility(visibility);
                     ReflectHook.logD("[exec] leftIconsContainer visibility -> " + visibility);
+                }
+                RoamingLeftController rc = activeRoamingController;
+                if (rc != null && container != null) {
+                    View ownerKey = findOwnerKey(container, holderMap);
+                    LeftIconsHolder holder = ownerKey != null ? holderMap.get(ownerKey) : null;
+                    if (holder != null) {
+                        holder.endSideHidden = (visibility != View.VISIBLE);
+                        rc.syncRoamingView(holder);
+                    }
                 }
             }
         };
@@ -939,6 +1666,32 @@ public final class LeftIconsHook {
             return;
         }
         try {
+            RoamingLeftController rc = activeRoamingController;
+            if (rc != null && holder.darkDispatcher != null && holder.darkReceiver != null) {
+                rc.detachDarkReceiver(holder.darkDispatcher, holder.darkReceiver);
+                holder.darkReceiver = null;
+            }
+            final ImageView roamView = holder.roamingView;
+            if (roamView != null) {
+                holder.roamingView = null;
+                ViewParent rp = roamView.getParent();
+                if (rp instanceof ViewGroup) {
+                    ViewGroup rvg = (ViewGroup) rp;
+                    if (isInLayoutHierarchy(rvg)) {
+                        postOutsideLayout(rvg, new Runnable() {
+                            @Override
+                            public void run() {
+                                ViewParent p = roamView.getParent();
+                                if (p instanceof ViewGroup && !isInLayoutHierarchy((View) p)) {
+                                    ((ViewGroup) p).removeView(roamView);
+                                }
+                            }
+                        }, MAX_LAYOUT_DEFERRALS);
+                    } else {
+                        rvg.removeView(roamView);
+                    }
+                }
+            }
             if (holder.injector != null) {
                 ReflectHook.callStaticMethodSilently(holder.injector.getClass(), "cancelAnimate", holder.iconContainer);
             }
@@ -1141,6 +1894,18 @@ public final class LeftIconsHook {
                 if (nextOrphan == orphan) break;
                 orphan = nextOrphan;
             }
+            View roamOrphan = mStatusBar.findViewWithTag(LEFT_ROAMING_TAG);
+            while (roamOrphan != null && roamOrphan != mStatusBar && roamOrphan.getParent() instanceof ViewGroup) {
+                ViewGroup rp = (ViewGroup) roamOrphan.getParent();
+                if (isInLayoutHierarchy(rp)) {
+                    ReflectHook.logI("[move] setup aborted: roaming orphan parent in layout");
+                    return;
+                }
+                rp.removeView(roamOrphan);
+                View nextRoam = mStatusBar.findViewWithTag(LEFT_ROAMING_TAG);
+                if (nextRoam == roamOrphan) break;
+                roamOrphan = nextRoam;
+            }
 
             Class<?> IconsContainer = ReflectHook.findClassIfExists("com.android.systemui.statusbar.views.MiuiStatusIconContainer", cl);
             if (IconsContainer == null) {
@@ -1263,11 +2028,41 @@ public final class LeftIconsHook {
             LeftIconsHolder holder = new LeftIconsHolder(iconContainer, darkIconManager, iconController, injector, animatorController);
             holderMap.put(mStatusBar, holder);
 
+            RoamingLeftController rc = activeRoamingController;
+            if (rc != null) {
+                ImageView roamingView = new ImageView(mStatusBar.getContext());
+                roamingView.setTag(LEFT_ROAMING_TAG);
+                roamingView.setScaleType(ImageView.ScaleType.CENTER);
+                roamingView.setImageDrawable(new RoamingGlyphDrawable(
+                        dpToPxF(mStatusBar, 9.5f), dpToPxF(mStatusBar, 13.0f)));
+                roamingView.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+                roamingView.setVisibility(View.GONE);
+                LinearLayout.LayoutParams roamLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                );
+                roamLp.gravity = Gravity.CENTER_VERTICAL;
+                roamingView.setLayoutParams(roamLp);
+                int roamIdx = Math.min(leftContainer.getChildCount(),
+                        Math.max(0, leftContainer.indexOfChild(iconContainer) + 1));
+                if (!isInLayoutHierarchy(leftContainer)) {
+                    leftContainer.addView(roamingView, roamIdx);
+                    holder.roamingView = roamingView;
+                    holder.darkDispatcher = dispatcher;
+                    holder.darkReceiver = rc.attachDarkReceiver(dispatcher, roamingView);
+                    ReflectHook.logI("[roam] mounted leftRoamingIcon idx=" + roamIdx
+                            + " darkReceiver=" + (holder.darkReceiver != null));
+                }
+            }
+
             ReflectHook.callMethodSilently(iconController, "addIconGroup", darkIconManager);
 
             for (int i = 0; i < iconContainer.getChildCount(); i++) {
                 normalizeLeftIconView(iconContainer.getChildAt(i), statusBarIconViewCls,
                         fIconViewBlocked, mIsIconBlocked, fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
+            }
+            if (rc != null) {
+                rc.syncRoamingView(holder);
             }
 
             ReflectHook.logI("[move] Attached leftIconsContainer to HomeStatusBarView, parent="
@@ -1345,6 +2140,15 @@ public final class LeftIconsHook {
         final Field fOldParentWidth = ReflectHook.resolveField(newStatusIconStateCls, "oldParentWidth");
         final Field fOldViewWidth = ReflectHook.resolveField(newStatusIconStateCls, "oldViewWidth");
         final Method mResetToTranslationX = ReflectHook.resolveMethod(folmeViewStateCls, "resetToTranslationX", float.class, View.class);
+
+        if (leftIcons.contains(Prefs.SLOT_ROAMING)) {
+            RoamingLeftController rc = new RoamingLeftController(
+                    cl, holderMap, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked);
+            activeRoamingController = rc;
+            rc.install();
+        } else {
+            activeRoamingController = null;
+        }
 
         // 1. Hook Dagger StatusBarIconList factory (in-place mutation of MiuiIconManagerUtils.RIGHT_BLOCK_LIST)
         // HyperOS 4 / Android 17: this factory lives in statusbar.dagger (verified against working pengeek build);
@@ -1676,7 +2480,7 @@ public final class LeftIconsHook {
                 new MethodHook() {
                     @Override
                     protected void after(HookParam param) {
-                        syncLeftContainerVisibility(param.getThisObject(), View.INVISIBLE);
+                        syncLeftContainerVisibility(param.getThisObject(), View.INVISIBLE, holderMap);
                     }
                 }
         );
@@ -1689,7 +2493,7 @@ public final class LeftIconsHook {
                 new MethodHook() {
                     @Override
                     protected void after(HookParam param) {
-                        syncLeftContainerVisibility(param.getThisObject(), View.VISIBLE);
+                        syncLeftContainerVisibility(param.getThisObject(), View.VISIBLE, holderMap);
                     }
                 }
         );
@@ -1812,6 +2616,31 @@ public final class LeftIconsHook {
                                 scheduleNormalizeContainer(c, statusBarIconViewCls,
                                         fIconViewBlocked, mIsIconBlocked,
                                         fIconViewIcon, fSbIconDrawableIcon, fSbIconLevel, mGetSlot);
+                            }
+                            final RoamingLeftController rc = activeRoamingController;
+                            if (rc != null) {
+                                ViewParent parent = c.getParent();
+                                if (parent instanceof ViewGroup) {
+                                    View rvObj = ((ViewGroup) parent).findViewWithTag(LEFT_ROAMING_TAG);
+                                    if (rvObj instanceof ImageView && rvObj.getVisibility() == View.VISIBLE) {
+                                        final ImageView rv = (ImageView) rvObj;
+                                        int wantPad = hasVisibleLeftIcon(c, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked)
+                                                ? Math.max(0, dpToPxF(rv, TARGET_VISUAL_GAP_DP) - TRIM_GUARD_PX * 2)
+                                                : 0;
+                                        if (rv.getPaddingStart() != wantPad || rv.getPaddingEnd() != 0
+                                                || rv.getPaddingTop() != 0 || rv.getPaddingBottom() != 0) {
+                                            final LinearLayout ic = c;
+                                            postOutsideLayout(rv, new Runnable() {
+                                                @Override
+                                                public void run() {
+                                                    if (rv.getParent() != null && ic.getParent() != null) {
+                                                        rc.syncRoamingStartPadding(rv, ic);
+                                                    }
+                                                }
+                                            }, MAX_LAYOUT_DEFERRALS);
+                                        }
+                                    }
+                                }
                             }
                         }
 
