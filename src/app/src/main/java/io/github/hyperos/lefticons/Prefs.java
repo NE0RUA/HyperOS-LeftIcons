@@ -20,11 +20,12 @@ public final class Prefs {
     public static final String KEY_HOTSPOT_HIDE_ON_ISLAND = "hotspot_hide_on_island";
     public static final String KEY_LEFT_ICON_GAP_X10 = "left_icon_gap_x10";
     public static final String KEY_CLOCK_ICON_GAP_X10 = "clock_icon_gap_x10";
+    public static final String KEY_LEFT_ICON_OFFSET_Y_X10 = "left_icon_offset_y_x10";
     public static final String KEY_PREFIX_SLOT = "slot_";
     /** Virtual slot (not in config_statusBarIcons): splits roaming R indicator out of mobile signal. */
     public static final String SLOT_ROAMING = "roaming";
 
-    /** Spacing values are stored in tenths of dp (e.g. 40 = 4.0 dp, step 5 = 0.5 dp). */
+    /** Spacing & offset values are stored in tenths of dp (e.g. 40 = 4.0 dp). */
     public static final int GAP_STEP_X10 = 5;
     public static final int MIN_LEFT_ICON_GAP_X10 = 0;
     public static final int MAX_LEFT_ICON_GAP_X10 = 120;
@@ -32,6 +33,10 @@ public final class Prefs {
     public static final int MIN_CLOCK_ICON_GAP_X10 = -60;
     public static final int MAX_CLOCK_ICON_GAP_X10 = 120;
     public static final int DEFAULT_CLOCK_ICON_GAP_X10 = 0;
+    public static final int OFFSET_Y_STEP_X10 = 2;
+    public static final int MIN_LEFT_ICON_OFFSET_Y_X10 = -40;
+    public static final int MAX_LEFT_ICON_OFFSET_Y_X10 = 40;
+    public static final int DEFAULT_LEFT_ICON_OFFSET_Y_X10 = 0;
 
     public static final class SlotItem {
         public final String slot;
@@ -112,6 +117,11 @@ public final class Prefs {
         return clampGapX10(val, MIN_CLOCK_ICON_GAP_X10, MAX_CLOCK_ICON_GAP_X10);
     }
 
+    public static int readLeftIconOffsetYX10(SharedPreferences prefs) {
+        int val = prefs == null ? DEFAULT_LEFT_ICON_OFFSET_Y_X10 : prefs.getInt(KEY_LEFT_ICON_OFFSET_Y_X10, DEFAULT_LEFT_ICON_OFFSET_Y_X10);
+        return clampGapX10(val, MIN_LEFT_ICON_OFFSET_Y_X10, MAX_LEFT_ICON_OFFSET_Y_X10);
+    }
+
     public static HashSet<String> readLeftSlots(SharedPreferences prefs) {
         HashSet<String> result = new HashSet<String>();
         for (SlotItem item : SLOTS) {
@@ -135,6 +145,7 @@ public final class Prefs {
         editor.putBoolean(KEY_HOTSPOT_HIDE_ON_ISLAND, true);
         editor.putInt(KEY_LEFT_ICON_GAP_X10, DEFAULT_LEFT_ICON_GAP_X10);
         editor.putInt(KEY_CLOCK_ICON_GAP_X10, DEFAULT_CLOCK_ICON_GAP_X10);
+        editor.putInt(KEY_LEFT_ICON_OFFSET_Y_X10, DEFAULT_LEFT_ICON_OFFSET_Y_X10);
         for (SlotItem item : SLOTS) {
             editor.putBoolean(item.prefKey(), item.defaultEnabled);
         }

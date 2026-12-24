@@ -94,6 +94,7 @@ public final class LeftIconsHook {
     /** Configurable left icon & clock-to-first-icon spacing stored in tenths of dp. */
     private static volatile int leftIconGapX10 = Prefs.DEFAULT_LEFT_ICON_GAP_X10;
     private static volatile int clockIconGapX10 = Prefs.DEFAULT_CLOCK_ICON_GAP_X10;
+    private static volatile int leftIconOffsetYX10 = Prefs.DEFAULT_LEFT_ICON_OFFSET_Y_X10;
     /** Horizontal anti-aliasing guard retained on each side when optically trimming a Drawable. */
     private static final int TRIM_GUARD_PX = 1;
     /** Alpha threshold (0..255) for detecting visible glyph pixels inside an icon drawable. */
@@ -2033,6 +2034,10 @@ public final class LeftIconsHook {
             if (latestClock != clockIconGapX10) {
                 clockIconGapX10 = latestClock;
             }
+            int latestOffsetY = Prefs.readLeftIconOffsetYX10(prefs);
+            if (latestOffsetY != leftIconOffsetYX10) {
+                leftIconOffsetYX10 = latestOffsetY;
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -2046,6 +2051,13 @@ public final class LeftIconsHook {
         int gapX10 = clockIconGapX10;
         if (gapX10 == 0 || view == null) return 0;
         return dpToPxF(view, gapX10 / 10f);
+    }
+
+    private static float getLeftIconOffsetYPx(View view) {
+        int offX10 = leftIconOffsetYX10;
+        if (offX10 == 0 || view == null || view.getResources() == null) return 0f;
+        return TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, offX10 / 10f, view.getResources().getDisplayMetrics());
     }
 
     /**
@@ -2098,8 +2110,9 @@ public final class LeftIconsHook {
     }
 
     /**
-     * Synchronizes physical horizontal margins on leftIconsContainer (clock ↔ first icon when left icons exist)
-     * and optional roamingView (icon ↔ R when left icons exist, or clock ↔ R when R is alone).
+     * Synchronizes physical horizontal margins and vertical offset (translationY) on
+     * leftIconsContainer (clock ↔ first icon when left icons exist) and optional roamingView
+     * (icon ↔ R when left icons exist, or clock ↔ R when R is alone).
      * Non-negative roaming gaps are applied via physical padding on roamingView (so its measuredWidth directly
      * reflects the spacing, matching the proven v1.0.14 behavior), while negative clock gaps when R is alone
      * use physical left/right margins.
@@ -2117,6 +2130,7 @@ public final class LeftIconsHook {
         boolean hasLeft = hasVisibleLeftIcon(iconContainer, statusBarIconViewCls, fIconViewBlocked, mIsIconBlocked);
         int clockPx = getClockIconGapPx(iconContainer);
         int iconPx = getLeftIconSpacingPx(iconContainer);
+        float offsetYPx = getLeftIconOffsetYPx(iconContainer);
         boolean changed = false;
 
         int wantContainerMargin = hasLeft ? clockPx : 0;
@@ -2126,6 +2140,10 @@ public final class LeftIconsHook {
             changed = true;
             ReflectHook.logI("[spacing] clockMargin -> L=" + wantIcLeft + " R=" + wantIcRight
                     + " (clockX10=" + clockIconGapX10 + " hasLeft=" + hasLeft + " sysRtl=" + systemRtl + ")");
+        }
+        if (Math.abs(iconContainer.getTranslationY() - offsetYPx) > 0.2f) {
+            iconContainer.setTranslationY(offsetYPx);
+            changed = true;
         }
 
         if (roamingView != null && roamingView.getParent() != null) {
@@ -2143,12 +2161,18 @@ public final class LeftIconsHook {
             if (setHorizontalMarginsPhysical(roamingView, wantMargL, wantMargR)) {
                 roamChanged = true;
             }
+            if (Math.abs(roamingView.getTranslationY() - offsetYPx) > 0.2f) {
+                roamingView.setTranslationY(offsetYPx);
+                roamChanged = true;
+            }
             if (roamChanged) {
                 changed = true;
                 ReflectHook.logI("[spacing] roamingGap -> padL=" + wantPadL + " padR=" + wantPadR
                         + " margL=" + wantMargL + " margR=" + wantMargR
+                        + " ty=" + offsetYPx
                         + " (hasLeft=" + hasLeft + " iconX10=" + leftIconGapX10
-                        + " clockX10=" + clockIconGapX10 + " sysRtl=" + systemRtl + ")");
+                        + " clockX10=" + clockIconGapX10 + " offsetYX10=" + leftIconOffsetYX10
+                        + " sysRtl=" + systemRtl + ")");
             }
         }
         return changed;
@@ -2258,12 +2282,17 @@ public final class LeftIconsHook {
     }
 
     /**
-     * Live-updates left icon & clock-to-first-icon spacing from RemotePreferences and schedules
-     * safe layout refreshes outside active traversal passes.
+     * Live-updates left icon spacing, clock-to-first-icon gap, and vertical offset from
+     * RemotePreferences and schedules safe layout refreshes outside active traversal passes.
      */
     public static void updateLeftSpacing(int leftX10, int clockX10) {
+        updateLeftSpacing(leftX10, clockX10, leftIconOffsetYX10);
+    }
+
+    public static void updateLeftSpacing(int leftX10, int clockX10, int offsetYX10) {
         leftIconGapX10 = Prefs.clampGapX10(leftX10, Prefs.MIN_LEFT_ICON_GAP_X10, Prefs.MAX_LEFT_ICON_GAP_X10);
         clockIconGapX10 = Prefs.clampGapX10(clockX10, Prefs.MIN_CLOCK_ICON_GAP_X10, Prefs.MAX_CLOCK_ICON_GAP_X10);
+        leftIconOffsetYX10 = Prefs.clampGapX10(offsetYX10, Prefs.MIN_LEFT_ICON_OFFSET_Y_X10, Prefs.MAX_LEFT_ICON_OFFSET_Y_X10);
         MAIN_HANDLER.post(new Runnable() {
             @Override
             public void run() {
@@ -2279,6 +2308,7 @@ public final class LeftIconsHook {
                 }
                 ReflectHook.logI("[spacing] live apply iconX10=" + leftIconGapX10
                         + " clockX10=" + clockIconGapX10
+                        + " offsetYX10=" + leftIconOffsetYX10
                         + " containers=" + lefts.size());
                 for (final LinearLayout c : lefts) {
                     if (c == null || c.getParent() == null) continue;
@@ -2315,8 +2345,10 @@ public final class LeftIconsHook {
                             }
                             ReflectHook.logI("[spacing] live done iconX10=" + leftIconGapX10
                                     + " clockX10=" + clockIconGapX10
+                                    + " offsetYX10=" + leftIconOffsetYX10
                                     + " iconPx=" + getLeftIconSpacingPx(c)
                                     + " clockPx=" + getClockIconGapPx(c)
+                                    + " ty=" + c.getTranslationY()
                                     + " rv=" + (rv != null)
                                     + " rvVis=" + (rv != null ? rv.getVisibility() : -1)
                                     + " rvPadL=" + (rv != null ? rv.getPaddingLeft() : -1)
@@ -3387,7 +3419,6 @@ public final class LeftIconsHook {
                 leftGapX10, Prefs.DEFAULT_CLOCK_ICON_GAP_X10);
     }
 
-    @SuppressWarnings("unchecked")
     public static void install(
             final ClassLoader cl,
             final HashSet<String> leftIcons,
@@ -3397,12 +3428,28 @@ public final class LeftIconsHook {
             int leftGapX10,
             int clockGapX10
     ) {
+        install(cl, leftIcons, nativeMode, hideBig5gMode, hideHotspotOnIslandMode,
+                leftGapX10, clockGapX10, Prefs.DEFAULT_LEFT_ICON_OFFSET_Y_X10);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void install(
+            final ClassLoader cl,
+            final HashSet<String> leftIcons,
+            boolean nativeMode,
+            boolean hideBig5gMode,
+            boolean hideHotspotOnIslandMode,
+            int leftGapX10,
+            int clockGapX10,
+            int leftOffsetYX10
+    ) {
         if (cl == null || leftIcons == null || leftIcons.isEmpty()) return;
         nativeCompat = nativeMode;
         islandHideBig5g = hideBig5gMode;
         hotspotHideOnIsland = hideHotspotOnIslandMode;
         leftIconGapX10 = Prefs.clampGapX10(leftGapX10, Prefs.MIN_LEFT_ICON_GAP_X10, Prefs.MAX_LEFT_ICON_GAP_X10);
         clockIconGapX10 = Prefs.clampGapX10(clockGapX10, Prefs.MIN_CLOCK_ICON_GAP_X10, Prefs.MAX_CLOCK_ICON_GAP_X10);
+        leftIconOffsetYX10 = Prefs.clampGapX10(leftOffsetYX10, Prefs.MIN_LEFT_ICON_OFFSET_Y_X10, Prefs.MAX_LEFT_ICON_OFFSET_Y_X10);
         hotspotIslandShowing = false;
         hotspotSystemVisible = false;
         ACTIVE_HOTSPOT_ISLANDS.clear();
@@ -3415,7 +3462,8 @@ public final class LeftIconsHook {
                 + ", islandHideBig5g = " + islandHideBig5g
                 + ", hotspotHideOnIsland = " + hotspotHideOnIsland
                 + ", leftIconGapX10 = " + leftIconGapX10
-                + ", clockIconGapX10 = " + clockIconGapX10);
+                + ", clockIconGapX10 = " + clockIconGapX10
+                + ", leftIconOffsetYX10 = " + leftIconOffsetYX10);
 
         final ArrayList<String> leftBlockList = new ArrayList<String>();
         final ArrayList<String> keyguardRightBlockList = new ArrayList<String>();
@@ -3968,8 +4016,12 @@ public final class LeftIconsHook {
                             int wantIcLeft = systemRtl ? 0 : wantContainerMargin;
                             int wantIcRight = systemRtl ? wantContainerMargin : 0;
                             boolean needMarginSync = false;
+                            float wantOffsetYPx = getLeftIconOffsetYPx(c);
+                            if (Math.abs(c.getTranslationY() - wantOffsetYPx) > 0.2f) {
+                                needMarginSync = true;
+                            }
                             ViewGroup.LayoutParams icLp = c.getLayoutParams();
-                            if (icLp instanceof ViewGroup.MarginLayoutParams) {
+                            if (!needMarginSync && icLp instanceof ViewGroup.MarginLayoutParams) {
                                 ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) icLp;
                                 if (mlp.isMarginRelative() || mlp.leftMargin != wantIcLeft || mlp.rightMargin != wantIcRight) {
                                     needMarginSync = true;
@@ -3990,7 +4042,8 @@ public final class LeftIconsHook {
                             }
                             if (!needMarginSync && rvFound != null && rvFound.getVisibility() == View.VISIBLE) {
                                 int wantRoamGap = hasLeft ? getLeftIconSpacingPx(c) : getClockIconGapPx(c);
-                                if (needsRoamingGapSync(rvFound, wantRoamGap, systemRtl)) {
+                                if (needsRoamingGapSync(rvFound, wantRoamGap, systemRtl)
+                                        || Math.abs(rvFound.getTranslationY() - wantOffsetYPx) > 0.2f) {
                                     needMarginSync = true;
                                 }
                             }

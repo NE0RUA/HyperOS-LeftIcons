@@ -20,7 +20,7 @@ public class LeftIconsModule extends XposedModule {
     public void onModuleLoaded(ModuleLoadedParam param) {
         ReflectHook.moduleInst = this;
         processName = param.getProcessName();
-        ReflectHook.logI("[init] module v1.0 loaded in process: " + processName);
+        ReflectHook.logI("[init] module v1.1 loaded in process: " + processName);
     }
 
     @Override
@@ -52,9 +52,11 @@ public class LeftIconsModule extends XposedModule {
 
         final int leftGapX10 = Prefs.readLeftIconGapX10(prefs);
         final int clockGapX10 = Prefs.readClockIconGapX10(prefs);
+        final int offsetYX10 = Prefs.readLeftIconOffsetYX10(prefs);
         LeftIconsHook.setRemotePrefs(prefs);
         ReflectHook.logI("[spacing] init leftIconGapX10=" + leftGapX10
                 + " clockIconGapX10=" + clockGapX10
+                + " leftIconOffsetYX10=" + offsetYX10
                 + " prefs=" + (prefs != null));
         try {
             LeftIconsHook.install(
@@ -64,7 +66,8 @@ public class LeftIconsModule extends XposedModule {
                     Prefs.readIslandHideBig5g(prefs),
                     Prefs.readHotspotHideOnIsland(prefs),
                     leftGapX10,
-                    clockGapX10
+                    clockGapX10,
+                    offsetYX10
             );
         } catch (Throwable t) {
             ReflectHook.logE("[init] LeftIconsHook.install failed", t);
@@ -76,12 +79,14 @@ public class LeftIconsModule extends XposedModule {
             spacingListener = (sp, key) -> {
                 if (key == null
                         || Prefs.KEY_LEFT_ICON_GAP_X10.equals(key)
-                        || Prefs.KEY_CLOCK_ICON_GAP_X10.equals(key)) {
+                        || Prefs.KEY_CLOCK_ICON_GAP_X10.equals(key)
+                        || Prefs.KEY_LEFT_ICON_OFFSET_Y_X10.equals(key)) {
                     int iconVal = Prefs.readLeftIconGapX10(remotePrefs);
                     int clockVal = Prefs.readClockIconGapX10(remotePrefs);
+                    int offsetYVal = Prefs.readLeftIconOffsetYX10(remotePrefs);
                     ReflectHook.logI("[spacing] pref changed key=" + key
-                            + " icon=" + iconVal + " clock=" + clockVal);
-                    LeftIconsHook.updateLeftSpacing(iconVal, clockVal);
+                            + " icon=" + iconVal + " clock=" + clockVal + " offsetY=" + offsetYVal);
+                    LeftIconsHook.updateLeftSpacing(iconVal, clockVal, offsetYVal);
                 }
             };
             try {

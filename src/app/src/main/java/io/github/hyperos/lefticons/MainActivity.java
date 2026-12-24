@@ -98,7 +98,7 @@ public class MainActivity extends Activity {
         headerCard.setPadding(dp(16), dp(16), dp(16), dp(16));
 
         TextView titleView = new TextView(this);
-        titleView.setText("状态栏图标左移 v1.0（HyperOS 4 专版）");
+        titleView.setText("状态栏图标左移 v1.1（HyperOS 4 专版）");
         titleView.setTextColor(textPrimary);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -207,7 +207,7 @@ public class MainActivity extends Activity {
         spacingHeader.setPadding(0, 0, 0, dp(4));
 
         TextView spacingTitle = new TextView(this);
-        spacingTitle.setText("左侧间距");
+        spacingTitle.setText("左侧位置与间距");
         spacingTitle.setTextColor(textSecondary);
         spacingTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         spacingTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -227,6 +227,7 @@ public class MainActivity extends Activity {
                 "调整时钟与第一个左移图标之间的距离（负值更贴近时钟，默认 0.0 dp = 系统原生）",
                 Prefs.MIN_CLOCK_ICON_GAP_X10,
                 Prefs.MAX_CLOCK_ICON_GAP_X10,
+                Prefs.GAP_STEP_X10,
                 Prefs.readClockIconGapX10(localPrefs),
                 Prefs.DEFAULT_CLOCK_ICON_GAP_X10,
                 true,
@@ -246,6 +247,7 @@ public class MainActivity extends Activity {
                 "控制左侧左移图标及漫游 R 标之间的光学间距（默认 4.0 dp）",
                 Prefs.MIN_LEFT_ICON_GAP_X10,
                 Prefs.MAX_LEFT_ICON_GAP_X10,
+                Prefs.GAP_STEP_X10,
                 Prefs.readLeftIconGapX10(localPrefs),
                 Prefs.DEFAULT_LEFT_ICON_GAP_X10,
                 false,
@@ -255,11 +257,33 @@ public class MainActivity extends Activity {
                 val -> saveInt(Prefs.KEY_LEFT_ICON_GAP_X10, val)
         );
 
+        View offsetYDiv = new View(this);
+        offsetYDiv.setBackgroundColor(dividerColor);
+        spacingCard.addView(offsetYDiv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1));
+
+        final SeekBar offsetYSeek = addSliderRow(
+                spacingCard,
+                "图标上下位移",
+                "微调左侧图标与漫游 R 标的垂直位置（负值向上、正值向下，0.2 dp 精细步进，默认 0.0 dp）",
+                Prefs.MIN_LEFT_ICON_OFFSET_Y_X10,
+                Prefs.MAX_LEFT_ICON_OFFSET_Y_X10,
+                Prefs.OFFSET_Y_STEP_X10,
+                Prefs.readLeftIconOffsetYX10(localPrefs),
+                Prefs.DEFAULT_LEFT_ICON_OFFSET_Y_X10,
+                true,
+                textPrimary,
+                textSecondary,
+                accentColor,
+                val -> saveInt(Prefs.KEY_LEFT_ICON_OFFSET_Y_X10, val)
+        );
+
         resetSpacing.setOnClickListener(v -> {
             clockGapSeek.setProgress((Prefs.DEFAULT_CLOCK_ICON_GAP_X10 - Prefs.MIN_CLOCK_ICON_GAP_X10) / Prefs.GAP_STEP_X10);
             leftGapSeek.setProgress((Prefs.DEFAULT_LEFT_ICON_GAP_X10 - Prefs.MIN_LEFT_ICON_GAP_X10) / Prefs.GAP_STEP_X10);
+            offsetYSeek.setProgress((Prefs.DEFAULT_LEFT_ICON_OFFSET_Y_X10 - Prefs.MIN_LEFT_ICON_OFFSET_Y_X10) / Prefs.OFFSET_Y_STEP_X10);
             saveInt(Prefs.KEY_CLOCK_ICON_GAP_X10, Prefs.DEFAULT_CLOCK_ICON_GAP_X10);
             saveInt(Prefs.KEY_LEFT_ICON_GAP_X10, Prefs.DEFAULT_LEFT_ICON_GAP_X10);
+            saveInt(Prefs.KEY_LEFT_ICON_OFFSET_Y_X10, Prefs.DEFAULT_LEFT_ICON_OFFSET_Y_X10);
         });
         root.addView(spacingCard);
 
@@ -375,6 +399,7 @@ public class MainActivity extends Activity {
             String summary,
             final int minX10,
             int maxX10,
+            final int stepX10,
             int currentX10,
             final int defaultX10,
             final boolean signed,
@@ -413,16 +438,17 @@ public class MainActivity extends Activity {
         container.addView(tvSummary);
 
         final SeekBar seekBar = new SeekBar(this);
-        int steps = Math.max(1, (maxX10 - minX10) / Prefs.GAP_STEP_X10);
+        int safeStep = Math.max(1, stepX10);
+        int steps = Math.max(1, (maxX10 - minX10) / safeStep);
         int clamped = Prefs.clampGapX10(currentX10, minX10, maxX10);
         seekBar.setMax(steps);
-        seekBar.setProgress((clamped - minX10) / Prefs.GAP_STEP_X10);
+        seekBar.setProgress((clamped - minX10) / safeStep);
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             private int lastSaved = clamped;
 
             @Override
             public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                int val = minX10 + progress * Prefs.GAP_STEP_X10;
+                int val = minX10 + progress * safeStep;
                 tvValue.setText(formatGapValue(val, defaultX10, signed));
                 if (fromUser && val != lastSaved) {
                     lastSaved = val;
@@ -436,7 +462,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onStopTrackingTouch(SeekBar bar) {
-                int val = minX10 + bar.getProgress() * Prefs.GAP_STEP_X10;
+                int val = minX10 + bar.getProgress() * safeStep;
                 lastSaved = val;
                 onChanged.onChanged(val);
             }
@@ -527,6 +553,7 @@ public class MainActivity extends Activity {
         ed.putBoolean(Prefs.KEY_HOTSPOT_HIDE_ON_ISLAND, Prefs.readHotspotHideOnIsland(localPrefs));
         ed.putInt(Prefs.KEY_LEFT_ICON_GAP_X10, Prefs.readLeftIconGapX10(localPrefs));
         ed.putInt(Prefs.KEY_CLOCK_ICON_GAP_X10, Prefs.readClockIconGapX10(localPrefs));
+        ed.putInt(Prefs.KEY_LEFT_ICON_OFFSET_Y_X10, Prefs.readLeftIconOffsetYX10(localPrefs));
         for (Prefs.SlotItem item : Prefs.SLOTS) {
             ed.putBoolean(item.prefKey(), localPrefs.getBoolean(item.prefKey(), item.defaultEnabled));
         }
