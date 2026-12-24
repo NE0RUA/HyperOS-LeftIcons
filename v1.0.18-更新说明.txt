@@ -1,0 +1,20 @@
+HyperOS 状态栏图标左移 v1.0.18（versionCode 19）更新说明
+=====================================================
+
+一、动画优化
+
+1. 右侧大 5G/4G 超级岛避让原生级高斯模糊动画 + 信号格错峰防重叠
+- 此前隐藏/恢复大 5G（mobile_type_single）直接切换 View.GONE / View.VISIBLE 导致闪现，而同步滑入的信号条会与原位淡出的大 5G 发生视觉重叠。
+- 现改用 GPU 硬件高斯模糊（RenderNode + RenderEffect.createBlurEffect(..., DECAL)）与错峰时序编排（零视图树增删、零逐帧 requestLayout）：
+  * 避让退场（260 ms）：立即将 mobile_type_single 设为 View.GONE 释放布局宽度（保证系统原生逻辑不会误隐藏信号格），同时在 rightContainer.getOverlay() 播放原位高斯模糊（0 → 5.5 dp）+ 居中缩放（1.0 → 0.6）+ 平滑淡出 + 轻收 4 dp。
+  * 信号格防重叠平移（scheduleSignalGlide）：经一次性 OnPreDrawListener 捕捉大 5G 隐藏前后信号格（mobile_signal_container）的真实屏幕位移差，先原地承接 105 ms 待大 5G 模糊消散，再在 240 ms 内顺滑移入空位，彻底消除重叠；若系统原生 Folme 已做位移补偿则自动跳过，避免双重动画。
+  * 空间恢复/超级岛消失：信号格先行顺滑左移腾出空位（0 → 240 ms），75 ms 后大 5G 从模糊缩小态（blur 5.5 dp → 0、scale 0.6 → 1.0、alpha 0 → 1）平滑解模糊浮现（260 ms），全过程零重叠。
+  * 内置 HARDWARE Bitmap 回退截图逻辑，快速反复进出超级岛自动打断并从当前位置无缝衔接。
+
+2. 左侧漫游 [R] 标同步接入同款 GPU 高斯模糊避让动画
+- 左侧漫游 R 标在触发超级岛避让隐藏与恢复时复用同一套 RenderNode / RenderEffect 高斯模糊 + 缩放淡入淡出过渡，模块卸载/解绑时自动取消并释放资源。
+
+二、安装与验证说明
+- 版本号：v1.0.18（versionCode 19），与 v1.0.17 同一正式签名证书（SHA-256: 0de4dbb6...），可直接覆盖安装。
+- 安装后建议重启手机或在 LSPosed 中重启「系统界面 (com.android.systemui)」。
+- 重点验证：超级岛展开/收缩触及右侧信号条时，观察大 5G/4G 是否带高斯模糊退场/浮现，且与信号格滑入/滑出无任何重叠残影。

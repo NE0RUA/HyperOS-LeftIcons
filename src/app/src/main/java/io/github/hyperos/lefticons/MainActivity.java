@@ -98,7 +98,7 @@ public class MainActivity extends Activity {
         headerCard.setPadding(dp(16), dp(16), dp(16), dp(16));
 
         TextView titleView = new TextView(this);
-        titleView.setText("状态栏图标左移 v1.0.17（HyperOS 4 专版）");
+        titleView.setText("状态栏图标左移 v1.0.18（HyperOS 4 专版）");
         titleView.setTextColor(textPrimary);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);

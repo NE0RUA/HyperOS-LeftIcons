@@ -1,5 +1,8 @@
 package io.github.hyperos.lefticons;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.content.res.Resources;
@@ -12,6 +15,10 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.graphics.Rect;
+import android.graphics.RecordingCanvas;
+import android.graphics.RenderEffect;
+import android.graphics.RenderNode;
+import android.graphics.Shader;
 import android.graphics.drawable.AnimationDrawable;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
@@ -24,7 +31,10 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewGroupOverlay;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
+import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -827,6 +837,10 @@ public final class LeftIconsHook {
         }
 
         void syncRoamingView(final LeftIconsHolder holder) {
+            syncRoamingView(holder, false);
+        }
+
+        void syncRoamingView(final LeftIconsHolder holder, final boolean animateIsland) {
             if (holder == null || holder.roamingView == null) return;
             final ImageView rv = holder.roamingView;
             Runnable apply = new Runnable() {
@@ -836,11 +850,26 @@ public final class LeftIconsHook {
                     int wantVis = (!roamingActive || holder.roamingHiddenByIsland)
                             ? View.GONE
                             : (holder.endSideHidden ? View.INVISIBLE : View.VISIBLE);
-                    if (rv.getVisibility() != wantVis) {
-                        rv.setVisibility(wantVis);
-                    }
-                    if (wantVis == View.VISIBLE) {
+                    boolean useIslandAnim = animateIsland && roamingActive && !holder.endSideHidden;
+                    if (useIslandAnim && wantVis == View.GONE && rv.getVisibility() == View.VISIBLE) {
+                        boolean rtl = isSystemLayoutRtl(holder.iconContainer);
+                        ViewGroup host = (rv.getParent() instanceof ViewGroup) ? (ViewGroup) rv.getParent() : null;
+                        animateIslandHideView(rv, host, rtl);
+                    } else if (useIslandAnim && wantVis == View.VISIBLE && rv.getVisibility() != View.VISIBLE) {
                         syncRoamingStartPadding(rv, holder.iconContainer);
+                        boolean rtl = isSystemLayoutRtl(holder.iconContainer);
+                        Drawable dr = rv.getDrawable();
+                        int expectedW = (dr != null && dr.getIntrinsicWidth() > 0 ? dr.getIntrinsicWidth() : dpToPx(rv, 13))
+                                + rv.getPaddingLeft() + rv.getPaddingRight();
+                        animateIslandShowView(rv, expectedW, rtl);
+                    } else {
+                        cancelIslandViewAnim(rv);
+                        if (rv.getVisibility() != wantVis) {
+                            rv.setVisibility(wantVis);
+                        }
+                        if (wantVis == View.VISIBLE) {
+                            syncRoamingStartPadding(rv, holder.iconContainer);
+                        }
                     }
                 }
             };
@@ -1227,7 +1256,520 @@ public final class LeftIconsHook {
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<View, Boolean>()));
     private static final Map<View, Integer> HIDDEN_BIG5G_WIDTHS =
             Collections.synchronizedMap(new WeakHashMap<View, Integer>());
+    private static final Map<View, ValueAnimator> ISLAND_VIEW_ANIMATORS =
+            Collections.synchronizedMap(new WeakHashMap<View, ValueAnimator>());
+    private static final Map<View, ValueAnimator> ISLAND_SLIDE_ANIMATORS =
+            Collections.synchronizedMap(new WeakHashMap<View, ValueAnimator>());
+    private static final PathInterpolator ISLAND_HIDE_INTERPOLATOR = new PathInterpolator(0.35f, 0f, 0.25f, 1f);
+    private static final PathInterpolator ISLAND_SHOW_INTERPOLATOR = new PathInterpolator(0.22f, 0.88f, 0.32f, 1f);
+    private static final PathInterpolator ISLAND_SLIDE_INTERPOLATOR = new PathInterpolator(0.22f, 0.9f, 0.32f, 1f);
+    private static final long ISLAND_HIDE_DURATION_MS = 260L;
+    private static final long ISLAND_SHOW_DURATION_MS = 260L;
+    private static final long SIGNAL_HIDE_GLIDE_DELAY_MS = 105L;
+    private static final long SIGNAL_GLIDE_DURATION_MS = 240L;
+    private static final long BIG5G_RESTORE_DELAY_MS = 75L;
+    private static final float ISLAND_MIN_SCALE = 0.6f;
+    private static final float ISLAND_MAX_BLUR_DP = 5.5f;
     private static volatile boolean loggedBig5gOrderSkip = false;
+
+    /**
+     * Hardware-accelerated overlay drawable using a RenderNode + RenderEffect Gaussian blur so
+     * exiting status bar icons dissolve with HyperOS-style blur + scale + fade while the real view
+     * is already GONE (zero view-tree mutations and zero per-frame requestLayout).
+     */
+    private static final class IslandGhostDrawable extends Drawable {
+        private final Bitmap bitmap;
+        private final int baseLeft;
+        private final int baseTop;
+        private final int baseW;
+        private final int baseH;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private RenderNode renderNode;
+        private float curAlpha = 1f;
+        private float curScale = 1f;
+        private float curDx = 0f;
+
+        IslandGhostDrawable(Bitmap bitmap, int baseLeft, int baseTop, int baseW, int baseH, int padPx) {
+            this.bitmap = bitmap;
+            this.baseLeft = baseLeft;
+            this.baseTop = baseTop;
+            this.baseW = baseW;
+            this.baseH = baseH;
+            setBounds(baseLeft - padPx, baseTop - padPx, baseLeft + baseW + padPx, baseTop + baseH + padPx);
+            try {
+                RenderNode node = new RenderNode("IslandGhost");
+                int nodeW = baseW + padPx * 2;
+                int nodeH = baseH + padPx * 2;
+                node.setPosition(baseLeft - padPx, baseTop - padPx, baseLeft + baseW + padPx, baseTop + baseH + padPx);
+                node.setPivotX(nodeW * 0.5f);
+                node.setPivotY(nodeH * 0.5f);
+                node.setClipToBounds(false);
+                RecordingCanvas rc = node.beginRecording(nodeW, nodeH);
+                try {
+                    rc.drawBitmap(bitmap, padPx, padPx, paint);
+                } finally {
+                    node.endRecording();
+                }
+                this.renderNode = node;
+            } catch (Throwable ignored) {
+                this.renderNode = null;
+            }
+        }
+
+        void update(float alpha, float scale, float dx, float blurPx) {
+            this.curAlpha = alpha;
+            this.curScale = scale;
+            this.curDx = dx;
+            RenderNode node = this.renderNode;
+            if (node != null) {
+                try {
+                    node.setAlpha(Math.max(0f, Math.min(1f, alpha)));
+                    node.setScaleX(scale);
+                    node.setScaleY(scale);
+                    node.setTranslationX(dx);
+                    if (blurPx >= 0.4f) {
+                        node.setRenderEffect(RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.DECAL));
+                    } else {
+                        node.setRenderEffect(null);
+                    }
+                } catch (Throwable ignored) {
+                    this.renderNode = null;
+                }
+            }
+            invalidateSelf();
+        }
+
+        void release() {
+            RenderNode node = this.renderNode;
+            this.renderNode = null;
+            if (node != null) {
+                try {
+                    node.setRenderEffect(null);
+                    node.discardDisplayList();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            if (bitmap == null || bitmap.isRecycled() || curAlpha <= 0.005f) return;
+            RenderNode node = this.renderNode;
+            if (node != null && canvas.isHardwareAccelerated()) {
+                try {
+                    canvas.drawRenderNode(node);
+                    return;
+                } catch (Throwable ignored) {
+                    this.renderNode = null;
+                }
+            }
+            int save = canvas.save();
+            try {
+                paint.setAlpha(Math.max(0, Math.min(255, Math.round(curAlpha * 255f))));
+                float cx = baseLeft + baseW * 0.5f + curDx;
+                float cy = baseTop + baseH * 0.5f;
+                canvas.translate(cx, cy);
+                canvas.scale(curScale, curScale);
+                canvas.drawBitmap(bitmap, -baseW * 0.5f, -baseH * 0.5f, paint);
+            } finally {
+                canvas.restoreToCount(save);
+            }
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    private static Bitmap captureViewBitmap(View view) {
+        if (view == null) return null;
+        int w = view.getWidth();
+        int h = view.getHeight();
+        if (w <= 0 || h <= 0 || w > 256 || h > 256) return null;
+        Bitmap bmp = null;
+        try {
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bmp);
+            view.draw(canvas);
+            return bmp;
+        } catch (Throwable ignored) {
+            if (bmp != null) {
+                bmp.recycle();
+            }
+            // Hardware-bitmap fallback for ImageView children.
+            if (view instanceof ImageView) {
+                Drawable dr = ((ImageView) view).getDrawable();
+                Drawable leaf = dr;
+                for (int d = 0; d < 4 && (leaf instanceof DrawableWrapper); d++) {
+                    Drawable inner = ((DrawableWrapper) leaf).getDrawable();
+                    if (inner == null || inner == leaf) break;
+                    leaf = inner;
+                }
+                if (leaf instanceof BitmapDrawable) {
+                    Bitmap src = ((BitmapDrawable) leaf).getBitmap();
+                    if (src != null && !src.isRecycled()) {
+                        Bitmap copy = null;
+                        Bitmap out = null;
+                        try {
+                            copy = src.copy(Bitmap.Config.ARGB_8888, false);
+                            if (copy != null) {
+                                out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                                Canvas c = new Canvas(out);
+                                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                                ColorFilter cf = ((ImageView) view).getColorFilter();
+                                if (cf != null) p.setColorFilter(cf);
+                                int pl = view.getPaddingLeft();
+                                int pt = view.getPaddingTop();
+                                int pr = view.getPaddingRight();
+                                int pb = view.getPaddingBottom();
+                                int availW = Math.max(1, w - pl - pr);
+                                int availH = Math.max(1, h - pt - pb);
+                                int dw = dr.getIntrinsicWidth() > 0 ? dr.getIntrinsicWidth() : copy.getWidth();
+                                int dh = dr.getIntrinsicHeight() > 0 ? dr.getIntrinsicHeight() : copy.getHeight();
+                                float scale = Math.min(1f, Math.min((float) availW / Math.max(1, dw),
+                                        (float) availH / Math.max(1, dh)));
+                                int rw = Math.max(1, Math.round(dw * scale));
+                                int rh = Math.max(1, Math.round(dh * scale));
+                                int dl = pl + (availW - rw) / 2;
+                                int dt = pt + (availH - rh) / 2;
+                                c.drawBitmap(copy, null, new Rect(dl, dt, dl + rw, dt + rh), p);
+                                return out;
+                            }
+                        } catch (Throwable ignored2) {
+                            if (out != null) out.recycle();
+                        } finally {
+                            if (copy != null) copy.recycle();
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    private static void cancelIslandViewAnim(View view) {
+        if (view == null) return;
+        ValueAnimator prev = ISLAND_VIEW_ANIMATORS.remove(view);
+        if (prev != null) {
+            try {
+                prev.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void cancelIslandSlideAnim(View view) {
+        if (view == null) return;
+        ValueAnimator prev = ISLAND_SLIDE_ANIMATORS.remove(view);
+        if (prev != null) {
+            try {
+                prev.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void resetIslandViewTransform(View view) {
+        if (view == null) return;
+        view.setAlpha(1f);
+        view.setScaleX(1f);
+        view.setScaleY(1f);
+        view.setTranslationX(0f);
+        view.resetPivot();
+        try {
+            view.setRenderEffect(null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Smoothly glides {@code signal} from its pre-layout visual window X to its new laid-out X
+     * using a one-shot OnPreDrawListener so {@code signal} never teleports on top of an exiting
+     * Big 5G blur ghost (and clears the slot before Big 5G blurs back in on restore).
+     */
+    private static void scheduleSignalGlide(final View signal, final long startDelayMs, final long durationMs) {
+        if (signal == null || !signal.isAttachedToWindow()) return;
+        int[] loc = new int[2];
+        signal.getLocationInWindow(loc);
+        final int oldVisualWinX = loc[0];
+
+        cancelIslandSlideAnim(signal);
+        signal.setTranslationX(0f);
+
+        final ViewTreeObserver vto = signal.getViewTreeObserver();
+        if (!vto.isAlive()) return;
+        final boolean[] handled = new boolean[1];
+        final ViewTreeObserver.OnPreDrawListener listener = new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                if (handled[0]) return true;
+                handled[0] = true;
+                ViewTreeObserver curVto = signal.getViewTreeObserver();
+                if (curVto.isAlive()) {
+                    curVto.removeOnPreDrawListener(this);
+                }
+                if (!signal.isAttachedToWindow()) return true;
+
+                int[] newLoc = new int[2];
+                signal.getLocationInWindow(newLoc);
+                final float startTx = oldVisualWinX - newLoc[0];
+                if (Math.abs(startTx) < 1f) {
+                    return true;
+                }
+
+                signal.setTranslationX(startTx);
+                final ValueAnimator slide = ValueAnimator.ofFloat(startTx, 0f);
+                slide.setStartDelay(startDelayMs);
+                slide.setDuration(durationMs);
+                slide.setInterpolator(ISLAND_SLIDE_INTERPOLATOR);
+                slide.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                    @Override
+                    public void onAnimationUpdate(ValueAnimator animation) {
+                        if (!signal.isAttachedToWindow()) {
+                            animation.cancel();
+                            return;
+                        }
+                        signal.setTranslationX((Float) animation.getAnimatedValue());
+                    }
+                });
+                slide.addListener(new AnimatorListenerAdapter() {
+                    private void finish() {
+                        signal.setTranslationX(0f);
+                        synchronized (ISLAND_SLIDE_ANIMATORS) {
+                            if (ISLAND_SLIDE_ANIMATORS.get(signal) == slide) {
+                                ISLAND_SLIDE_ANIMATORS.remove(signal);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        finish();
+                    }
+
+                    @Override
+                    public void onAnimationCancel(Animator animation) {
+                        finish();
+                    }
+                });
+                ISLAND_SLIDE_ANIMATORS.put(signal, slide);
+                slide.start();
+                return true;
+            }
+        };
+        vto.addOnPreDrawListener(listener);
+        MAIN_HANDLER.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (handled[0]) return;
+                handled[0] = true;
+                ViewTreeObserver curVto = signal.getViewTreeObserver();
+                if (curVto.isAlive()) {
+                    curVto.removeOnPreDrawListener(listener);
+                }
+            }
+        }, 80L);
+    }
+
+    /**
+     * Immediately hides {@code view} (View.GONE so layout space is freed on the very next frame)
+     * while playing a HyperOS-style GPU Gaussian blur + scale + fade exit ghost in
+     * {@code overlayHost.getOverlay()}.
+     * Must only be called on the main thread outside layout passes.
+     */
+    private static void animateIslandHideView(final View view, final ViewGroup overlayHost, final boolean tuckRight) {
+        if (view == null) return;
+        final float startAlpha = Math.max(0f, Math.min(1f, view.getAlpha()));
+        final float startScale = Math.max(ISLAND_MIN_SCALE, Math.min(1f, view.getScaleX()));
+        cancelIslandViewAnim(view);
+
+        Bitmap captured = null;
+        int relLeft = 0;
+        int relTop = 0;
+        if (overlayHost != null && overlayHost.isAttachedToWindow() && startAlpha > 0.02f) {
+            int[] locV = new int[2];
+            int[] locH = new int[2];
+            view.getLocationInWindow(locV);
+            overlayHost.getLocationInWindow(locH);
+            relLeft = locV[0] - locH[0];
+            relTop = locV[1] - locH[1];
+            captured = captureViewBitmap(view);
+        }
+
+        resetIslandViewTransform(view);
+        if (view.getVisibility() != View.GONE) {
+            view.setVisibility(View.GONE);
+        }
+
+        if (captured == null || overlayHost == null || !overlayHost.isAttachedToWindow()) {
+            if (captured != null) captured.recycle();
+            return;
+        }
+
+        final Bitmap bmp = captured;
+        final float maxBlurPx = dpToPxF(overlayHost, ISLAND_MAX_BLUR_DP);
+        final int padPx = dpToPx(overlayHost, 14);
+        final IslandGhostDrawable ghost = new IslandGhostDrawable(bmp, relLeft, relTop, bmp.getWidth(), bmp.getHeight(), padPx);
+        ghost.update(startAlpha, startScale, 0f, 0f);
+        final ViewGroupOverlay overlay = overlayHost.getOverlay();
+        overlay.add(ghost);
+
+        final float endDx = tuckRight ? dpToPxF(overlayHost, 4f) : -dpToPxF(overlayHost, 4f);
+        final boolean[] cleaned = new boolean[1];
+        final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+        anim.setDuration(ISLAND_HIDE_DURATION_MS);
+        anim.setInterpolator(ISLAND_HIDE_INTERPOLATOR);
+        anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                if (!overlayHost.isAttachedToWindow()) {
+                    animation.cancel();
+                    return;
+                }
+                float t = (Float) animation.getAnimatedValue();
+                float a = startAlpha * Math.max(0f, 1f - t);
+                float sc = startScale + (ISLAND_MIN_SCALE - startScale) * t;
+                float blur = maxBlurPx * t;
+                ghost.update(a, sc, endDx * t, blur);
+            }
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            private void cleanup() {
+                if (cleaned[0]) return;
+                cleaned[0] = true;
+                try {
+                    overlay.remove(ghost);
+                } catch (Throwable ignored) {
+                }
+                ghost.release();
+                if (!bmp.isRecycled()) {
+                    bmp.recycle();
+                }
+                synchronized (ISLAND_VIEW_ANIMATORS) {
+                    if (ISLAND_VIEW_ANIMATORS.get(view) == anim) {
+                        ISLAND_VIEW_ANIMATORS.remove(view);
+                    }
+                }
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                cleanup();
+            }
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                cleanup();
+            }
+        });
+        ISLAND_VIEW_ANIMATORS.put(view, anim);
+        anim.start();
+    }
+
+    private static void animateIslandShowView(final View view, int expectedW, final boolean fromRight) {
+        animateIslandShowView(view, expectedW, fromRight, 0L);
+    }
+
+    /**
+     * Restores {@code view} (View.VISIBLE) with a smooth HyperOS-style GPU Gaussian unblur + scale
+     * + fade reveal, optionally staggered by {@code startDelayMs} so a sliding neighbor clears the
+     * slot first.
+     * Must only be called on the main thread outside layout passes.
+     */
+    private static void animateIslandShowView(final View view, int expectedW, final boolean fromRight, long startDelayMs) {
+        if (view == null) return;
+        cancelIslandViewAnim(view);
+
+        int initW = view.getWidth() > 0 ? view.getWidth() : (expectedW > 0 ? expectedW : dpToPx(view, 14));
+        int initH = view.getHeight() > 0
+                ? view.getHeight()
+                : (view.getParent() instanceof View ? ((View) view.getParent()).getHeight() : dpToPx(view, 16));
+        final float startDx = fromRight ? dpToPxF(view, 3f) : -dpToPxF(view, 3f);
+        final float maxBlurPx = dpToPxF(view, ISLAND_MAX_BLUR_DP);
+
+        view.setPivotX(initW * 0.5f);
+        view.setPivotY(initH * 0.5f);
+        view.setAlpha(0f);
+        view.setScaleX(ISLAND_MIN_SCALE);
+        view.setScaleY(ISLAND_MIN_SCALE);
+        view.setTranslationX(startDx);
+        try {
+            if (maxBlurPx >= 0.4f) {
+                view.setRenderEffect(RenderEffect.createBlurEffect(maxBlurPx, maxBlurPx, Shader.TileMode.DECAL));
+            }
+        } catch (Throwable ignored) {
+        }
+        if (view.getVisibility() != View.VISIBLE) {
+            view.setVisibility(View.VISIBLE);
+        }
+
+        final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+        anim.setStartDelay(startDelayMs);
+        anim.setDuration(ISLAND_SHOW_DURATION_MS);
+        anim.setInterpolator(ISLAND_SHOW_INTERPOLATOR);
+        anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                if (!view.isAttachedToWindow() || view.getVisibility() != View.VISIBLE) {
+                    animation.cancel();
+                    return;
+                }
+                int cw = view.getWidth();
+                int ch = view.getHeight();
+                if (cw > 0) view.setPivotX(cw * 0.5f);
+                if (ch > 0) view.setPivotY(ch * 0.5f);
+                float t = (Float) animation.getAnimatedValue();
+                view.setAlpha(t);
+                float sc = ISLAND_MIN_SCALE + (1f - ISLAND_MIN_SCALE) * t;
+                view.setScaleX(sc);
+                view.setScaleY(sc);
+                view.setTranslationX(startDx * (1f - t));
+                float blur = maxBlurPx * (1f - t);
+                try {
+                    if (blur >= 0.4f) {
+                        view.setRenderEffect(RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.DECAL));
+                    } else {
+                        view.setRenderEffect(null);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            private void finish() {
+                resetIslandViewTransform(view);
+                synchronized (ISLAND_VIEW_ANIMATORS) {
+                    if (ISLAND_VIEW_ANIMATORS.get(view) == anim) {
+                        ISLAND_VIEW_ANIMATORS.remove(view);
+                    }
+                }
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                finish();
+            }
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                finish();
+            }
+        });
+        ISLAND_VIEW_ANIMATORS.put(view, anim);
+        anim.start();
+    }
 
     private static void ensureMobileResIds(View view) {
         if (idMobileGroup != -1 && idMobileTypeSingle != -1 && idMobileSignalContainer != -1) return;
@@ -1251,11 +1793,12 @@ public final class LeftIconsHook {
      * Reverses Super Island avoidance priority between signal bars (mobile_signal_container)
      * and standalone Big 5G/4G (mobile_type_single) inside right-side ModernStatusBarMobileView:
      * when the island overlaps the signal bars and big 5G sits on the far side, hide big 5G first
-     * so mobile_group shrinks and signal bars stay visible beside the island.
+     * with a GPU Gaussian blur exit while smoothly gliding signal into the vacated slot so the two
+     * never overlap.
      * Mutates visibility only via postOutsideLayout to stay safe outside traversal passes.
      */
     private static void applyRightMobileIslandOrder(
-            LinearLayout rightContainer,
+            final LinearLayout rightContainer,
             Class<?> modernMobileViewCls,
             Method mGetInjector,
             Field fInjIslandShowing,
@@ -1263,6 +1806,8 @@ public final class LeftIconsHook {
     ) {
         if (!islandHideBig5g || rightContainer == null || isLeftContainer(rightContainer)) return;
         if (modernMobileViewCls == null || mGetInjector == null) return;
+        // Match MiuiStatusIconContainer.onLayout coordinate convention (outer container direction).
+        final boolean rtl = rightContainer.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
         int count = rightContainer.getChildCount();
         for (int i = 0; i < count; i++) {
             View child = rightContainer.getChildAt(i);
@@ -1272,7 +1817,7 @@ public final class LeftIconsHook {
 
             View group = child.findViewById(idMobileGroup);
             final View big5g = group != null ? group.findViewById(idMobileTypeSingle) : null;
-            View signal = group != null ? group.findViewById(idMobileSignalContainer) : null;
+            final View signal = group != null ? group.findViewById(idMobileSignalContainer) : null;
             if (group == null || big5g == null || signal == null) continue;
 
             boolean showing = false;
@@ -1293,14 +1838,16 @@ public final class LeftIconsHook {
             boolean hiddenByUs = HIDDEN_BIG5G_VIEWS.contains(big5g);
             if (!showing) {
                 if (hiddenByUs && HIDDEN_BIG5G_VIEWS.remove(big5g)) {
-                    HIDDEN_BIG5G_WIDTHS.remove(big5g);
+                    Integer savedWObj = HIDDEN_BIG5G_WIDTHS.remove(big5g);
+                    final int restoreW = savedWObj != null && savedWObj > 0 ? savedWObj : dpToPx(group, 14);
                     postOutsideLayout(big5g, new Runnable() {
                         @Override
                         public void run() {
                             if (HIDDEN_BIG5G_VIEWS.contains(big5g)) return;
                             if (big5g.getParent() != null && big5g.getVisibility() != View.VISIBLE) {
-                                big5g.setVisibility(View.VISIBLE);
-                                ReflectHook.logD("[island5g] restored big5g (island hidden)");
+                                scheduleSignalGlide(signal, 0L, SIGNAL_GLIDE_DURATION_MS);
+                                animateIslandShowView(big5g, restoreW, !rtl, BIG5G_RESTORE_DELAY_MS);
+                                ReflectHook.logD("[island5g] restored big5g with blur anim (island hidden)");
                             }
                         }
                     }, MAX_LAYOUT_DEFERRALS);
@@ -1308,11 +1855,9 @@ public final class LeftIconsHook {
                 continue;
             }
 
-            // Match MiuiStatusIconContainer.onLayout coordinate convention (outer container direction).
-            boolean rtl = rightContainer.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
             if (hiddenByUs) {
                 Integer savedWObj = HIDDEN_BIG5G_WIDTHS.get(big5g);
-                int savedW = savedWObj != null && savedWObj > 0 ? savedWObj : dpToPx(group, 14);
+                final int savedW = savedWObj != null && savedWObj > 0 ? savedWObj : dpToPx(group, 14);
                 int hysteresis = dpToPx(group, 4);
                 boolean canRestore = rtl
                         ? (islandInWidth - savedW - hysteresis) >= signal.getRight()
@@ -1324,8 +1869,9 @@ public final class LeftIconsHook {
                         public void run() {
                             if (HIDDEN_BIG5G_VIEWS.contains(big5g)) return;
                             if (big5g.getParent() != null && big5g.getVisibility() != View.VISIBLE) {
-                                big5g.setVisibility(View.VISIBLE);
-                                ReflectHook.logD("[island5g] restored big5g (space cleared)");
+                                scheduleSignalGlide(signal, 0L, SIGNAL_GLIDE_DURATION_MS);
+                                animateIslandShowView(big5g, savedW, !rtl, BIG5G_RESTORE_DELAY_MS);
+                                ReflectHook.logD("[island5g] restored big5g with blur anim (space cleared)");
                             }
                         }
                     }, MAX_LAYOUT_DEFERRALS);
@@ -1365,8 +1911,9 @@ public final class LeftIconsHook {
                     public void run() {
                         if (!HIDDEN_BIG5G_VIEWS.contains(big5g)) return;
                         if (big5g.getParent() != null && big5g.getVisibility() == View.VISIBLE) {
-                            big5g.setVisibility(View.GONE);
-                            ReflectHook.logI("[island5g] hid big5g to keep signal visible"
+                            scheduleSignalGlide(signal, SIGNAL_HIDE_GLIDE_DELAY_MS, SIGNAL_GLIDE_DURATION_MS);
+                            animateIslandHideView(big5g, rightContainer, !rtl);
+                            ReflectHook.logI("[island5g] hid big5g with blur anim to keep signal visible"
                                     + " islandInW=" + islandWLog + " sigEdge=" + sigEdge);
                         }
                     }
@@ -1654,7 +2201,7 @@ public final class LeftIconsHook {
             if (holder.roamingHiddenByIsland) {
                 holder.roamingHiddenByIsland = false;
                 ReflectHook.logI("[roam] island cleared -> restore leftRoamingIcon");
-                rc.syncRoamingView(holder);
+                rc.syncRoamingView(holder, true);
             }
             return;
         }
@@ -1693,7 +2240,7 @@ public final class LeftIconsHook {
                 ReflectHook.logI("[roam] island avoid -> hidden=" + shouldHide
                         + " containerIslandW=" + containerIslandNewWidth
                         + " islandRect=" + islandRect);
-                rc.syncRoamingView(holder);
+                rc.syncRoamingView(holder, true);
             }
         }
     }
@@ -2405,6 +2952,7 @@ public final class LeftIconsHook {
             }
             final ImageView roamView = holder.roamingView;
             if (roamView != null) {
+                cancelIslandViewAnim(roamView);
                 holder.roamingView = null;
                 ViewParent rp = roamView.getParent();
                 if (rp instanceof ViewGroup) {

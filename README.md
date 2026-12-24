@@ -2,7 +2,7 @@
 
 面向小米 HyperOS 4（Android 17）的 LSPosed 模块（基于 `libxposed` API 101），将系统状态栏右侧的系统图标（如静音/震动、定位、勿扰等）移动到状态栏左侧紧邻时钟横向并排显示，完整保留原生 Folme 动画与超级岛自动避让。
 
-- **当前版本**：`v1.0.17`（`versionCode 18`）
+- **当前版本**：`v1.0.18`（`versionCode 19`）
 - **模块包名**：`io.github.hyperos.lefticons`（独立包名，可与 Pengeek 等模块共存）
 - **唯一作用域**：`com.android.systemui`（系统界面）
 - **实测环境**：小米 15 · HyperOS 4.0.4.0 · Android 17 · SukiSU 40994-5 · LSPosed 2.2.2
@@ -49,8 +49,8 @@
 
 ## 安装与使用
 
-1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.17.apk` 并安装。
-   - **注意**：`v1.0.17` 使用本仓库发布签名证书（`SHA-256: 0D:E4:DB:B6:...`）；若此前安装的是不同签名证书的版本（如旧版 `v1.0.9` 或其他本地自签包），覆盖安装提示签名不一致时请先卸载旧版再安装。
+1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.18.apk` 并安装。
+   - **注意**：`v1.0.17` / `v1.0.18` 使用本仓库发布签名证书（`SHA-256: 0D:E4:DB:B6:...`），可直接覆盖安装；若此前安装的是不同签名证书的版本（如旧版 `v1.0.9` 或其他本地自签包），覆盖安装提示签名不一致时请先卸载旧版再安装。
 2. 在 **LSPosed 管理器**中启用本模块，作用域**仅勾选 `系统界面 (com.android.systemui)`**。
 3. 如设备同时安装有 **Pengeek**，请先在 Pengeek 中关闭「系统图标移到左侧显示」及相关左移图标选项，避免冲突。
 4. 打开「状态栏图标左移」App 勾选需要左移的图标后，在 LSPosed 中重启 `com.android.systemui` 即可生效。
@@ -112,7 +112,12 @@ cd src
 
 ---
 
-## 最近更新（v1.0.17）
+## 最近更新（v1.0.18）
+
+- **右侧大 5G/4G 超级岛避让原生级高斯模糊动画 + 信号格错峰防重叠**：采用 `RenderNode` + `RenderEffect.createBlurEffect`（`DECAL` 硬件高斯模糊）实现大 5G 模糊缩放退场（`260 ms`、`0 → 5.5 dp`）与解模糊浮现（`260 ms`），并通过 `OnPreDrawListener` 捕捉信号格真实位移差做错峰平滑平移（退场延迟 `105 ms` 待大 5G 充分模糊消散后再在 `240 ms` 内移入，恢复时信号格先行左移腾位 `75 ms` 后大 5G 再浮现），彻底消除重叠与闪现。
+- **左侧漫游 `R` 标同步接入同款 GPU 高斯模糊超级岛避让过渡动画**，卸载解绑时自动取消并释放资源。
+
+### v1.0.17
 
 - **新增「时钟到首个图标」与「图标间距」滑块**：支持调整左侧时钟到第一个图标的距离（`-6.0 ~ +12.0 dp`，默认 `0.0 dp` 系统原生）与左侧图标/漫游 `R` 标之间的间距（`0.0 ~ 12.0 dp`，默认 `4.0 dp`）；时钟间距通过物理 `leftMargin`/`rightMargin`（全新 `LayoutParams`）生效，漫游 `R` 标非负间距采用物理 `padding`，容器 `onMeasure`/`onLayout` Hook 使用 `PRIORITY_LOWEST` 避免被同类右侧间距模块覆盖，配合 `RemotePreferences` 实时同步。
 - **重绘 iOS 风格漫游 `R` 标并支持超级岛自动避让**：参考 SF Symbols `r.square.fill` 重绘 `12.5 × 12.5 dp` 圆角实心徽章 + `Path.Op.DIFFERENCE` 镂空粗体 `R`；在 `IslandMonitor.updateContainerSize`（含仅显示 `R` 标时）及容器尺寸变化时自动避让超级岛并带 `2 dp` 迟滞恢复。
