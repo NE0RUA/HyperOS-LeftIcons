@@ -1,60 +1,81 @@
-# HyperOS-LeftIcons（HyperOS 4 状态栏图标左移）
+# HyperOS-LeftIcons
 
-面向小米 HyperOS 4（Android 17）的 LSPosed 模块（基于 `libxposed` API 101），将系统状态栏右侧的系统图标（如静音/震动、定位、勿扰等）移动到状态栏左侧紧邻时钟横向并排显示，完整保留原生 Folme 动画与超级岛自动避让。
+面向小米 **HyperOS 4（Android 17）** 的 LSPosed 模块（基于 `libxposed` API 101）。将系统状态栏右侧图标（静音/震动、定位、勿扰、个人热点、漫游 `R` 等）移至状态栏左侧紧邻时钟横向并排显示，完整保留原生 Folme 动画，并针对双侧超级岛避让、左侧光学等距排版与高斯模糊过渡动画做了深度适配。
 
-- **当前版本**：`v1.0.18`（`versionCode 19`）
-- **模块包名**：`io.github.hyperos.lefticons`（独立包名，可与 Pengeek 等模块共存）
-- **唯一作用域**：`com.android.systemui`（系统界面）
-- **实测环境**：小米 15 · HyperOS 4.0.4.0 · Android 17 · SukiSU 40994-5 · LSPosed 2.2.2
+| 项目 | 信息 |
+| --- | --- |
+| **当前正式版** | [`v1.0`](../../releases/tag/v1.0)（`versionCode 20`） |
+| **模块包名** | `io.github.hyperos.lefticons`（独立包名，可与同类状态栏模块共存） |
+| **LSPosed 作用域** | 仅需勾选 `com.android.systemui`（系统界面） |
+| **实测环境** | Xiaomi 15（`dada`）· HyperOS 4.0.4.0 · Android 17（SDK 37）· LSPosed 2.2.3 |
 
 ---
 
-## 功能特性
+## 核心特性
 
-- **多图标紧邻时钟横向并排**：在左侧容器内反转 `LayoutDirection`，使左移图标锚定在时钟旁并向屏幕中心方向自然排列。
-- **光学边界裁剪与等距排版**：通过 `OpticalTrimDrawable` 测算图标可见像素边界并裁去多余透明留白，同时修复 HyperOS 4 `MiuiStatusIconContainer` 初始化 `iconSpacing=6500 px` 的问题，使「时钟 ↔ 静音 ↔ 勿扰 ↔ GPS」与原生右侧图标保持紧致等距。
-- **超级岛自动避让**：Hook `IslandMonitor$RealContainerIslandMonitor.updateContainerSize` 进行左侧镜像宽度计算，并对非重叠场景负值进行 `<= 0 → -1` 钳制，防止容器被压扁。
-- **保留原生 Folme 动画**：在 `addIconGroup` 之前完成 `animatorController`、`islandController` 等接线，完整保留原生出现/消失及平移动画。
-- **锁屏状态栏右侧恢复**：通过 `KeyguardStatusBarViewController.onViewAttached` 恢复锁屏右侧原始屏蔽列表，避免锁屏状态下右侧图标被误隐藏。
-- **低开销热路径**：默认关闭调试日志（`debug_log_v2 = false`），启动后缓存反射句柄与光学裁剪结果，并跳过 `mBlocked` 隐藏槽位。
+### 1. 状态栏系统图标左移 & 原生并排
+- 在左侧状态栏挂载独立 `MiuiStatusIconContainer` 并反转容器 `LayoutDirection`，使左移图标紧邻时钟锚定、向屏幕中心自然并排生长。
+- 在 `addIconGroup` 前完成 `animatorController`、`islandController` 与 `ignoredSlots` 接线，完整保留 HyperOS 原生出现、消失与位移动画。
+- 支持锁屏状态栏右侧恢复（`KeyguardStatusBarViewController.onViewAttached`），锁屏界面右侧图标不被误隐藏。
+
+### 2. 漫游（`R`）独立拆分 & iOS 风格徽章
+- 适配 HyperOS 4 Compose / ViewModel 架构：从 `MiuiMobileIconVMImpl.getCellProvider()` 解包 `MiuiCellularIconVM`，屏蔽信号格内自带的漫游标识，同时通过 `JavaAdapter` 实时订阅漫游状态，在左侧相邻挂载受 `DarkIconDispatcher` 深浅色着色的独立漫游标。
+- 参考 iOS / SF Symbols（`r.square.fill`）绘制 `12.5 × 12.5 dp` 圆角实心徽章 + `Path.Op.DIFFERENCE` 单路径镂空粗体 `R`，兼容硬件加速与深浅色状态栏自动切换。
+
+### 3. 光学边界裁剪 & 左侧实时间距调节
+- 通过 `OpticalTrimDrawable` 自动测算状态栏图标真实可见像素边界并裁去多余透明留白，修复 HyperOS 4 容器初始化 `iconSpacing = 6500 px` 导致的异常撑开。
+- 内置「左侧间距」实时调节卡片（`0.5 dp` 步进 + 一键恢复默认），经 `RemotePreferences` 实时同步，**不修改右侧图标或电池间距**，避免与其他右侧美化模块冲突：
+  - **时钟到首个图标**（`-6.0 ~ +12.0 dp`，默认 `0.0 dp` 系统原生）：通过物理 `leftMargin / rightMargin` 精准调节时钟与左侧首个图标的距离（支持负值收紧）。
+  - **图标间距**（`0.0 ~ 12.0 dp`，默认 `4.0 dp`）：同步控制左移图标之间及与漫游 `R` 标之间的光学间距；容器 Hook 采用 `PRIORITY_LOWEST` 优先级，防止左容器 `iconSpacing` 被其他右侧间距模块覆盖。
+
+### 4. 双侧超级岛智能避让 & 原生级高斯模糊动画
+- **左侧超级岛避让**：镜像接管 `IslandMonitor$RealContainerIslandMonitor.updateContainerSize`，自动避让左侧容器及漫游 `R` 标（含左侧仅显示 `R` 标场景），带 `2 dp` 迟滞防边界闪烁。
+- **右侧超级岛优先隐藏大 `5G/4G`**：超级岛触及右侧信号条时，优先隐藏大 `5G/4G`（`mobile_type_single`）以保留信号格（`mobile_signal_container`），空间恢复后按 `4 dp` 迟滞自动还原。
+- **GPU 高斯模糊退场 + 信号格错峰防重叠**：采用 `RenderNode` + `RenderEffect.createBlurEffect(..., DECAL)` 实现 `260 ms` 高斯模糊（`0 → 5.5 dp`）+ 缩放淡出与解模糊浮现，并经一次性 `OnPreDrawListener` 捕捉信号格真实位移差做错峰平滑平移（退场延迟 `105 ms`、恢复先行左移腾位），彻底避免重叠与闪现。
+- **热点超级岛防重复**：监听 `DynamicIslandController.onIslandViewChanged`，个人热点超级岛显示期间自动隐藏重复的 `hotspot` 图标，超级岛消失后按系统真实态恢复。
+
+### 5. 稳定性与低开销
+- 全链路视图变更严格遵守主线程校验与 `postOutsideLayout` 延迟保护，杜绝在 `onMeasure` / `onLayout` 遍历期间触发 `FrameLayout.layoutChildren` 空指针崩溃。
+- 默认关闭调试日志（`debug_log_v2 = false`），启动后缓存反射句柄与光学裁剪边界，热路径零多余开销。
 
 ---
 
 ## 支持左移的图标槽位
 
-可在模块设置页自由开关（`Prefs.SLOTS`）：
+可在模块设置页按需开关（默认开启 5 项常用图标）：
 
 | 槽位 (`slot`) | 名称 | 默认状态 |
-|---|---|---|
-| `volume` | 声音情景（静音 / 震动） | 开启 |
-| `location` | GPS 定位 | 开启 |
-| `zen` | 勿扰模式 | 开启 |
+| --- | --- | --- |
+| `volume` | 声音情景（静音 / 震动） | 默认开启 |
+| `location` | GPS 定位 | 默认开启 |
+| `zen` | 勿扰模式 | 默认开启 |
+| `hotspot` | 个人热点 | 默认开启 |
+| `roaming`（虚拟槽位） | 漫游（`R`）（从移动信号拆分） | 默认开启 |
 | `alarm_clock` | 闹钟 | 关闭 |
 | `network_speed` | 实时网速 | 关闭 |
 | `bluetooth` | 蓝牙 | 关闭 |
 | `nfc` | NFC | 关闭 |
 | `headset` | 耳机 | 关闭 |
 | `vpn` | VPN | 关闭 |
-| `hotspot` | 个人热点 | 开启 |
-| `roaming`（虚拟槽位） | 漫游（R）（从 `mobile` 拆分） | 开启 |
 
 ### 其他设置项
 
-- **启用左侧系统图标**（`enabled`，默认开启）：总开关，关闭后全部图标恢复系统右侧显示。
-- **左侧间距**（`clock_icon_gap_x10` / `left_icon_gap_x10`）：提供两个 `0.5 dp` 步进滑块与「恢复默认」按钮，分别调整「时钟到首个图标」（`-6.0 ~ +12.0 dp`，默认 `0.0 dp` 系统原生，负值更贴近时钟）与「图标间距」（`0.0 ~ 12.0 dp`，默认 `4.0 dp`，同步作用于左移图标及漫游 `R` 标）；支持 `RemotePreferences` 实时预览。
-- **禁用实验性几何 Hook**（`native_compat_v2`，默认关闭）：诊断开关，仅关闭超级岛宽度镜像与位移修正（动画接线始终保留）。
-- **输出调试日志**（`debug_log_v2`，默认关闭）：开启后向 LSPosed 模块日志输出诊断信息，排查问题时使用。
+- **启用左侧系统图标**：总开关，关闭后全部图标恢复系统右侧原生位置。
+- **超级岛优先隐藏大 5G**（默认开启）：右侧超级岛触及信号条时先以模糊动画收起大 `5G/4G`，优先保留信号格。
+- **热点超级岛显示时隐藏热点图标**（默认开启）：个人热点超级岛显示时自动隐藏状态栏热点图标，消失后恢复。
+- **左侧间距**（实时生效）：独立调节「时钟到首个图标」与「图标间距」，支持一键恢复默认。
+- **禁用实验性几何 Hook**（默认关闭）：排查兼容问题用的诊断开关，仅关闭超级岛宽度镜像与位移修正。
+- **输出调试日志**（默认关闭）：排障时开启，日志输出至 LSPosed 模块日志（标签 `HyperOSLeftIcons`）。
 
 ---
 
 ## 安装与使用
 
-1. 从 [Releases](../../releases) 下载最新 `HyperOS-LeftIcons-1.0.18.apk` 并安装。
-   - **注意**：`v1.0.17` / `v1.0.18` 使用本仓库发布签名证书（`SHA-256: 0D:E4:DB:B6:...`），可直接覆盖安装；若此前安装的是不同签名证书的版本（如旧版 `v1.0.9` 或其他本地自签包），覆盖安装提示签名不一致时请先卸载旧版再安装。
+1. 前往 [Releases](../../releases) 下载最新正式版 **`HyperOS-LeftIcons-1.0.apk`** 并安装。
+   - **签名说明**：正式版 `v1.0`（`versionCode 20`）使用发布签名证书（`SHA-256: 0de4dbb6...`），可从使用同证书的 `v1.0.17 / v1.0.18` Preview 版直接覆盖安装；若设备上安装的是其他签名证书的旧版，提示签名不一致时请先卸载旧版再安装。
 2. 在 **LSPosed 管理器**中启用本模块，作用域**仅勾选 `系统界面 (com.android.systemui)`**。
-3. 如设备同时安装有 **Pengeek**，请先在 Pengeek 中关闭「系统图标移到左侧显示」及相关左移图标选项，避免冲突。
-4. 打开「状态栏图标左移」App 勾选需要左移的图标后，在 LSPosed 中重启 `com.android.systemui` 即可生效。
-5. **覆盖安装新版 APK 后建议重启手机**：LSPosed 守护进程可能缓存旧版 APK 路径导致模块未加载。
+3. 如同时安装了其他状态栏美化模块（如 Pengeek / HyperChanger 等），请关闭其内部的「状态栏图标左移」功能以避免重复挂载；右侧图标/电池间距可正常共存。
+4. 打开「状态栏图标左移」App 完成配置后，在 LSPosed 内重启 `com.android.systemui`（覆盖安装新版 APK 后建议重启手机以防守护进程缓存旧路径）。
 
 ---
 
@@ -62,9 +83,11 @@
 
 ```text
 HyperOS-LeftIcons/
-├── README.md                                  # 项目说明
-├── HyperOS-LeftIcons-维护文档.md              # 架构、Hook 原理与排障维护文档
-├── v1.0.9-更新说明.txt                        # v1.0.9 根因修复与变更说明
+├── README.md                                  # 项目说明（当前页面）
+├── docs/
+│   ├── DEVLOG.md                              # 开发与故障排查日志
+│   ├── HyperOS-LeftIcons-维护文档.md          # 架构、Hook 原理与适配维护手册
+│   └── previews/                              # 开发过程 Preview 版（v1.0.9 ~ v1.0.18）历史更新记录
 └── src/                                       # Android Gradle 工程（compileSdk 36 / minSdk 35）
     ├── build.gradle
     ├── settings.gradle
@@ -78,32 +101,21 @@ HyperOS-LeftIcons/
             │   ├── module.prop                # libxposed API 101
             │   └── scope.list                 # com.android.systemui
             └── java/io/github/hyperos/lefticons/
-                ├── LeftIconsModule.java       # 模块入口与 RemotePreferences 读取
-                ├── Prefs.java                 # 偏好键与 SLOTS 定义
-                ├── MainActivity.java          # 纯代码设置 UI 与偏好同步
-                ├── LeftIconsHook.java         # SystemUI 核心 Hook、光学裁剪与岛避让
-                └── ReflectHook.java           # 反射/Hook 封装与日志工具
+                ├── LeftIconsModule.java       # 模块入口与 RemotePreferences 监听
+                ├── Prefs.java                 # 偏好键、滑块范围与槽位定义
+                ├── MainActivity.java          # 纯代码设置界面与配置同步
+                ├── LeftIconsHook.java         # SystemUI 核心 Hook、光学裁剪、超级岛避让与模糊动画
+                └── ReflectHook.java           # 反射与 libxposed API 101 Hook 封装
 ```
-
----
-
-## 实现原理简述
-
-1. **Slot 列表与双侧屏蔽（Blocklist）**：Hook `CentralSurfacesDependenciesModule_ProvideStatusBarIconListFactory.provideStatusBarIconList`（含旧包名与构造器兜底）及 `StatusBarIconList.findOrInsertSlot`，将选中槽位写入 `MiuiIconManagerUtils.RIGHT_BLOCK_LIST`、未选中槽位加入左容器屏蔽列表。
-2. **Compose 状态栏 DI 捕获**：适配 HyperOS 4 Compose 状态栏，遍历 `StatusBarRootKt$$ExternalSyntheticLambdaN` 按字段类型名匹配捕获 `StatusBarIconController`、`DarkIconDispatcher` 及 `DarkIconManager` 工厂，并在状态栏 `FrameLayout` 返回后挂载左容器。
-3. **容器挂载与接线**：创建 `MiuiStatusIconContainer`（`tag = "leftIconsContainer"`），在 `addIconGroup` 前绑定 `animatorController`、`islandController` 与 `ignoredSlots`，再通过工厂创建 `DarkIconManager` 并填充 `mBlockList`。
-4. **光学裁剪与超级岛避让**：在 `MiuiStatusIconContainer.onMeasure` / `onLayout` 及尺寸刷新钩子中对可见左移图标应用 `OpticalTrimDrawable` 与统一间距，并镜像接管 `IslandMonitor$RealContainerIslandMonitor.updateContainerSize`。
-
-更多底层细节、调试方法与演进记录请参阅 [HyperOS-LeftIcons-维护文档.md](./HyperOS-LeftIcons-维护文档.md) 与 [v1.0.9-更新说明.txt](./v1.0.9-更新说明.txt)。
 
 ---
 
 ## 本地构建
 
-- **构建环境**：JDK 21 · Gradle 8.14.4 · AGP 8.13.2 · `compileSdk 36`（`minSdk 35` / `targetSdk 35`）
-- **依赖**：`io.github.libxposed:api:101.0.1`、`io.github.libxposed:service:101.0.0`
+- **构建环境**：JDK 17+ · Gradle 8.14.4 · AGP 8.13.2 · `compileSdk 36`（`minSdk 35` / `targetSdk 35`）
+- **核心依赖**：`io.github.libxposed:api:101.0.1`、`io.github.libxposed:service:101.0.0`
 
-`src/app/build.gradle` 依赖外部签名配置文件 `keystore.properties`（未包含在仓库中）。自行构建时请配置自己的 Android SDK 路径（`src/local.properties`）并修改 `src/app/build.gradle` 中的 `keystorePropertiesFile` 路径与签名配置：
+在项目根目录放置自有的 `keystore.properties`（已被 `.gitignore` 忽略）并配置 Android SDK 后执行：
 
 ```bash
 cd src
@@ -112,37 +124,7 @@ cd src
 
 ---
 
-## 最近更新（v1.0.18）
+## 版本历史
 
-- **右侧大 5G/4G 超级岛避让原生级高斯模糊动画 + 信号格错峰防重叠**：采用 `RenderNode` + `RenderEffect.createBlurEffect`（`DECAL` 硬件高斯模糊）实现大 5G 模糊缩放退场（`260 ms`、`0 → 5.5 dp`）与解模糊浮现（`260 ms`），并通过 `OnPreDrawListener` 捕捉信号格真实位移差做错峰平滑平移（退场延迟 `105 ms` 待大 5G 充分模糊消散后再在 `240 ms` 内移入，恢复时信号格先行左移腾位 `75 ms` 后大 5G 再浮现），彻底消除重叠与闪现。
-- **左侧漫游 `R` 标同步接入同款 GPU 高斯模糊超级岛避让过渡动画**，卸载解绑时自动取消并释放资源。
-
-### v1.0.17
-
-- **新增「时钟到首个图标」与「图标间距」滑块**：支持调整左侧时钟到第一个图标的距离（`-6.0 ~ +12.0 dp`，默认 `0.0 dp` 系统原生）与左侧图标/漫游 `R` 标之间的间距（`0.0 ~ 12.0 dp`，默认 `4.0 dp`）；时钟间距通过物理 `leftMargin`/`rightMargin`（全新 `LayoutParams`）生效，漫游 `R` 标非负间距采用物理 `padding`，容器 `onMeasure`/`onLayout` Hook 使用 `PRIORITY_LOWEST` 避免被同类右侧间距模块覆盖，配合 `RemotePreferences` 实时同步。
-- **重绘 iOS 风格漫游 `R` 标并支持超级岛自动避让**：参考 SF Symbols `r.square.fill` 重绘 `12.5 × 12.5 dp` 圆角实心徽章 + `Path.Op.DIFFERENCE` 镂空粗体 `R`；在 `IslandMonitor.updateContainerSize`（含仅显示 `R` 标时）及容器尺寸变化时自动避让超级岛并带 `2 dp` 迟滞恢复。
-- **同步与日志加固**：补齐 `syncLocalToRemote` 中的 `hotspot_hide_on_island`、`clock_icon_gap_x10` 与 `left_icon_gap_x10` 同步，新增 `[spacing]` / `[roam]` E 级诊断日志。
-
-### v1.0.13
-
-- **修复漫游（`R`）左移不生效**（基于 `System UI_17.03.260226.r.apk` 字节码核对）：`MobileIconsViewModel.createViewModel(int)` 返回的 `Triple.getThird()` 为 `MiuiMobileIconVMImpl`，现先经 `getCellProvider()` 解包 `MiuiCellularIconVM` 并直接读取其原始 `mobileRoamVisible` / `smallRoamVisible` 字段，避免自屏蔽为 `false`；同时为 `collectFlow` 增加 `JavaAdapterKt.collectFlow` 兜底与 `logI` 诊断日志。
-- **右侧超级岛优先隐藏大 5G**：新增「超级岛优先隐藏大 5G」开关（`island_hide_big5g`，默认开启）。在右侧 `MiuiStatusIconContainer.onLayout` 中检测 `ModernStatusBarMobileViewInjector.islandInWidth`，当超级岛触及信号条（`mobile_signal_container`）且大 5G（`mobile_type_single`）位于远离岛的一侧时，延迟隐藏大 5G 以腾出宽度保留信号指示器，并在岛收起后按滞回间距自动恢复。
-
-### v1.0.12
-
-- **新增漫游（R）图标左移**：由于 HyperOS 4 的 `config_statusBarIcons` 中无独立 `roaming` 槽位，改为 Hook `MiuiCellularIconVM.getMobileRoamVisible()` / `getSmallRoamVisible()` 隐藏右侧漫游标识，并通过 `MobileIconsViewModel.createViewModel` 与 `JavaAdapter.alwaysCollectFlow` 订阅漫游状态，在左侧相邻挂载受 `DarkIconDispatcher` 着色的独立 `leftRoamingIcon`（默认开启）。
-
-### v1.0.11
-
-- **新增个人热点图标左移**：在 `Prefs.SLOTS` 中加入 `hotspot` 槽位（默认开启），并同步更新设置页标题与默认提示文案。
-
-### v1.0.10
-
-- **布局遍历与线程安全加固**：将光学裁剪与 Padding 归零移出 `onMeasure`，补齐主线程与 `isInLayoutHierarchy` 延迟保护；串行化 `lambda / bind / onUnbind` 生命周期；保护共享 blocklist、`diRefs`、`PENDING_SETUP / STATUS_BAR_GEN` 与锁屏 `refreshIconGroup` 恢复逻辑。
-- **修复潜在每帧重投递循环**：抽取 `shouldNormalizeChild(...)`，统一排除 `AnimationDrawable` 与非 `StatusBarIconView` `ImageView`，并在 `onMeasure` 跳过已分离容器。
-- **更换发布签名证书**：从 `v1.0.9` 升级前需先卸载旧版。
-
-### v1.0.9
-
-- **修复 SystemUI 启动崩溃 / ANR**：移除 `normalizeLeftIconView` 中会触发 `View.resolvePadding() -> onRtlPropertiesChanged() -> updateDrawable(true)` 递归环路的 Padding 调用；移除 3 个额外热路径 Hook 并加入 `ThreadLocal` 重入保护与 `mBlocked` 槽位跳过。
-- **对齐时钟与图标间距**：移除容器尾部多余 `wantPadEnd`，并将 `TARGET_VISUAL_GAP_DP` 调整为 `4.0f`，使「时钟 ↔ 静音 ↔ 勿扰 ↔ GPS」间距与原生右侧图标保持一致。
+- **`v1.0`（正式版，Latest）**：整合全部已验证特性与稳定性加固——系统图标左移、iOS 风格漫游 `R` 标拆分与避让、左侧实时双滑块间距、右侧大 5G 优先避让 + GPU 高斯模糊与信号格错峰防重叠动画、热点超级岛自动隐藏。
+- **`v1.0.9 ~ v1.0.18`（Preview 开发过程版）**：已统一标记为 GitHub `Pre-release`，详细迭代记录归档于 [`docs/previews/`](./docs/previews/) 与 [`docs/DEVLOG.md`](./docs/DEVLOG.md)。

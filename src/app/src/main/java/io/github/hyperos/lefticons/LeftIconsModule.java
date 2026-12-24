@@ -20,7 +20,7 @@ public class LeftIconsModule extends XposedModule {
     public void onModuleLoaded(ModuleLoadedParam param) {
         ReflectHook.moduleInst = this;
         processName = param.getProcessName();
-        ReflectHook.logI("[init] module v1.0.18 loaded in process: " + processName);
+        ReflectHook.logI("[init] module v1.0 loaded in process: " + processName);
     }
 
     @Override
